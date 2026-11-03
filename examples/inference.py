@@ -7,6 +7,7 @@ from mmengine import Config
 import mmengine
 from mmengine.dist import init_dist, get_dist_info
 
+import gptqmodel
 import torch.distributed as dist
 from kairos.apis.builder import build_model_pipeline
 from kairos.modules.utils.prompt_rewriter import PromptRewriter

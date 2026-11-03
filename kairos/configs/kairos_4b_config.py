@@ -2,7 +2,8 @@
 
 KAIROS_MODEL_DIR = 'models'
 
-pretrained_dit = f'{KAIROS_MODEL_DIR}/Kairos/models/robot/kairos-common-4B-720P.safetensors'
+# pretrained_dit = f'{KAIROS_MODEL_DIR}/Kairos-model/kairos-agi/kairos-sensenova-4B-720P/kairos-common-4B-720P.safetensors'
+pretrained_dit = f'{KAIROS_MODEL_DIR}/Kairos-model/kairos-agi/kairos-sensenova-robot-4B-480P-distilled/kairos-robot-4B-480P-distilled.safetensors'
 text_encoder_path =  f'{KAIROS_MODEL_DIR}/Qwen/Qwen2.5-VL-7B-Instruct-AWQ/'
 vae_path = f'{KAIROS_MODEL_DIR}/Wan2.1-T2V-14B/Wan2.1_VAE.pth'
 prompt_rewriter_path = f'{KAIROS_MODEL_DIR}/Qwen/Qwen3-VL-8B-Instruct/'
