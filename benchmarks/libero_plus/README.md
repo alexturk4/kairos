@@ -139,10 +139,20 @@ ln -s /path/to/libEGL.so.1.1.0 /usr/lib/x86_64-linux-gnu/libEGL.so.1
 ```bash
 cd benchmarks/libero_plus
 
-export WAM_PRETRAINED_DIT=/path/to/step-XXXXX-ema.safetensors
+cp env.example .env
+# Edit .env with your interpreter, LIBERO package, and model paths.
 
 bash run.sh
 ```
+
+`run.sh` automatically sources `.env` beside the script, regardless of the current
+working directory, and exports its variables to the server and evaluation
+processes. Assignments in `.env` override inherited environment values; variables
+not assigned there retain their environment values or use the script defaults.
+Use absolute paths for interpreters, packages, and checkpoints because the server
+and client run from different directories. This is a trusted Bash configuration
+file, so only source content you trust. `.env` is ignored by Git; commit
+`env.example`, not your local `.env`.
 
 可指定 category 或 run id：
 
@@ -155,7 +165,8 @@ bash run.sh run2 run7
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `WAM_PRETRAINED_DIT` | category 配置中的占位路径 | DiT checkpoint，运行前应设置为实际存在的文件 |
+| `WAM_PRETRAINED_DIT` | `${KAIROS_MODEL_DIR}/Kairos-model/kairos-agi/kairos-4B-robot-LIBERO-plus/kairos-4B-robot-LIBERO-plus.safetensors` | DiT checkpoint，运行前应设置为实际存在的文件 |
+| `KAIROS_MODEL_DIR` | repository `models/` directory | Shared model assets root |
 | `WAM_PORT` | `8005` | 与 LIBERO 的 8002 不同 |
 | `MODEL_ENDPOINT` | `http://127.0.0.1:${WAM_PORT}` | 评测连接地址 |
 | `WAM_GPU_IDS` | 按 category 配置 | WAM worker 绑定的 GPU；用 `bash run.sh --list` 查看 |

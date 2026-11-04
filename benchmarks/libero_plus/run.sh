@@ -8,8 +8,14 @@ export COMMON_ROOT="$(cd "${PROJECT_ROOT}/../common" && pwd)"
 export KAIROS_WAM_ROOT="$(cd "${PROJECT_ROOT}/../.." && pwd)"
 export KAIROS_WAM_BENCH_ROOT="${PROJECT_ROOT}/kairos_wam"
 
+if [[ -f "${PROJECT_ROOT}/.env" ]]; then
+  set -a
+  source "${PROJECT_ROOT}/.env"
+  set +a
+fi
+
 # Shared paths and interpreters.
-export KAIROS_MODEL_DIR="${KAIROS_MODEL_DIR:-/path/to/kairos_model}"
+export KAIROS_MODEL_DIR="${KAIROS_MODEL_DIR:-${KAIROS_WAM_ROOT}/models}"
 export LIBERO_PKG_ROOT="${LIBERO_PKG_ROOT:-${PROJECT_ROOT}/third_party/LIBERO-plus}"
 export SERVER_PYTHON="${SERVER_PYTHON:-/path/to/kairos-wam/bin/python}"
 export KAIROS_WAM_PYTHON="${KAIROS_WAM_PYTHON:-${SERVER_PYTHON}}"
@@ -64,7 +70,7 @@ CATEGORIES=(
 # Per-category defaults copied from run1.sh..run7.sh.
 # Fields:
 #   run_job|category|WAM_GPU_IDS|EVAL_GPU_IDS|MULTIRUN_NUM_GPUS|MAX_TASKS_PER_GPU|WAM_PRETRAINED_DIT
-DEFAULT_DIT="/path/to/step-XXXXX-ema.safetensors"
+DEFAULT_DIT="${KAIROS_MODEL_DIR}/Kairos-model/kairos-agi/kairos-4B-robot-LIBERO-plus/kairos-4B-robot-LIBERO-plus.safetensors"
 CATEGORY_SPECS=(
   "run1|Background Textures|0,0,1,1|5,6|2|1|${DEFAULT_DIT}"
   "run2|Camera Viewpoints|0,0,1,1|0,1|2|1|${DEFAULT_DIT}"

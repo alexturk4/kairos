@@ -38,7 +38,7 @@ class WamInferEngine:
         self._lock = threading.Lock()
 
         _ensure_dist_init()
-        cfg = Config.fromfile(self.cfg_path)
+        cfg = Config.fromfile(self.cfg_path, lazy_import=False)
         self.pipeline = build_model_pipeline(cfg.pipeline)
         self.pipeline.eval()
         print(f'[wam_service] pipeline loaded from: {self.cfg_path}')
