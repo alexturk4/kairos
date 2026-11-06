@@ -2,10 +2,15 @@
 
 ## Status and scope
 
-- Prepared: 2026-11-03.
-- Repository revision inspected: `39812f7aa787dc2882a775474bc4afcd35a2ce93`.
+- Prepared: 2026-11-03. Revised: 2026-11-05 (see
+  [Revision 2026-11-05](#revision-2026-11-05-target-machine-and-upstream-changes)).
+- Repository revision inspected: `39812f7aa787dc2882a775474bc4afcd35a2ce93`;
+  re-checked at `8cd0425`.
 - This is a static assessment and implementation plan, not an XPU compatibility
   certification. No migration code or environment changes have been made.
+- **Where they conflict, the [Revision 2026-11-05](#revision-2026-11-05-target-machine-and-upstream-changes)
+  and [Option A execution plan](#option-a-execution-plan) sections supersede the
+  older phase text below.** Track progress in the Option A checklist.
 - Primary scope: the inference flow in [examples/inference.py](../examples/inference.py),
   including the equivalent 237-line inference snapshot supplied during planning.
   That flow loads a config and JSON input, initializes distributed state, builds
@@ -17,12 +22,293 @@
   [docker/requirements.txt](../docker/requirements.txt),
   [examples/inference.py](../examples/inference.py), and
   [kairos/configs/kairos_4b_config.py](../kairos/configs/kairos_4b_config.py).
-  They were included in the assessment and left untouched. A clone of the
-  revision above alone will not include those local changes.
+  They were included in the assessment and left untouched. They are now
+  committed in `9d106dd`.
 
 **Bottom line:** this is feasible in principle, but not a global replacement of
 `cuda` with `xpu`. The main feasibility risks are attention kernels, GatedDeltaNet
 and its Triton dependencies, and quantized text-encoder loading.
+
+## Revision 2026-11-05: target machine and upstream changes
+
+### Target machine (recorded)
+
+- 4x Intel Arc Pro B60, 24 GB each; Linux 6.17; Intel GPU driver and `xpu-smi`
+  present. No Python ML environment yet (no `torch`); `models/` is absent.
+
+### Hardware-specific risks added
+
+1. **FP64.** Arc-class GPUs lack native FP64. `rope_apply` multiplies
+   a complex-half tensor by `complex128` frequencies inside every attention block
+   ([kairos_dit.py](../kairos/modules/dits/kairos_dit.py)), and
+   `sinusoidal_embedding_1d` uses float64. Probe FP64/complex support first; if
+   unsupported or emulated-slow, compute RoPE in FP32 real arithmetic with
+   frequencies precomputed in float64 on CPU, and measure the error.
+2. **24 GB per device.** 4B DiT bf16 is about 8 GB; Qwen2.5-VL-7B is about 16 GB
+   bf16 or about 6 GB AWQ; the WAM action DiT and VAE add more. An unquantized
+   text encoder will not co-reside with the DiT. Use `load_models_to_device`
+   offload (or text-encoder unload after encoding) before considering
+   quantization.
+3. **`torch.compile` is disabled whenever CUDA is absent.** Both DiT modules set
+   `TORCHDYNAMO_DISABLE=1` if `torch.cuda.is_available()` is false. This only
+   blocks the FlexAttention path, which is deferred (see below); make the guard
+   capability-based when compilation is enabled.
+
+### Attention requirements by target
+
+Use SDPA for the first correct run on both targets; treat FlexAttention as a
+later optimization validated against the SDPA results.
+
+- **Video generation** ([examples/inference.py](../examples/inference.py),
+  `KairosDiT`): dilation is applied by rearrangement before the attention call,
+  so only full attention and a symmetric token-level sliding window of
+  `L * window_size` are needed. At 480x640x81 frames this is 25,200 tokens with
+  a +/-3,600-token window; a single dense mask would need about 25 GB of scores.
+  Use frame-blocked SDPA: each query frame block attends only to its neighbor
+  frames, with a band mask inside the block.
+- **WAM** ([libero_wam_infer_config.py](../benchmarks/libero_plus/configs/libero_wam_infer_config.py),
+  `KairosDiTV2` + `Simple_Multi_DIT_Wrapper`): about 1,200 video tokens
+  (224x448, 3 latent frames) plus 32 action tokens, so dense masks are cheap.
+  [mot.py](../kairos/modules/dits/mot.py) already has an SDPA (`torch_compat`)
+  branch. Add an `sdpa` case to
+  [mot_mask_utils.py](../kairos/modules/dits/mot_mask_utils.py) that
+  materializes the existing `mask_mod` functions with
+  `torch.nn.attention.flex_attention.create_mask`, preserving FA/SWA/DSWA and
+  video/action/history semantics without compilation. `mot.py` also forces
+  `torch.amp.autocast('cuda', ...)`, which does not apply to XPU tensors.
+- XPU SDPA with arbitrary masks may use the math path; acceptable for
+  correctness, then measure before optimizing.
+
+### Impact of upstream commit `8cd0425` (see [change.md](../change.md))
+
+- No changes under `kairos/`; the XPU findings above still apply.
+- **CUDA WAM run exists elsewhere.** The LIBERO-Plus WAM server ran on CUDA
+  (Python 3.12, unquantized `Qwen/Qwen2.5-VL-7B-Instruct`, LIBERO-Plus checkpoint
+  containing `video_dit.*` and `action_dit.*`), but on a different machine that
+  may not be accessible. A CUDA capture is optional; see
+  [Validation strategy](#validation-strategy).
+- **MMEngine on Python 3.12.** `Config.fromfile` misdetects `os` and selects lazy
+  imports, so configs calling `os.environ` raise `RuntimeError`. If the XPU
+  environment uses Python 3.12, apply `lazy_import=False` to every XPU entry
+  point that loads such configs (`examples/inference.py` currently does not).
+- **Asset layout.** The tested layout stores the VAE at
+  `Wan-AI/Wan2.2-T2V-A14B/Wan2.1_VAE.pth`, while the example configs expect
+  `Wan2.1-T2V-14B/Wan2.1_VAE.pth`. Download once and align paths through config
+  or a symlink.
+- **Unquantized encoder is the validated WAM choice.** This supports deferring
+  AWQ, subject to the memory constraint above.
+- **Convention.** Record each XPU adaptation as a dated entry in
+  [change.md](../change.md): reason, files, and what was validated.
+- The health-polling `Argument list too long` issue matters only once the HTTP
+  service is ported.
+
+### Validation strategy
+
+**Primary acceptance** is end-to-end: human assessment of generated video
+quality, or task success rate for WAM (compare with the published results in
+[eval_libero_plus.png](../assets/evals/eval_libero_plus.png)). No CUDA reference
+is required.
+
+**Required, cheap:** XPU vs CPU FP32/FP64 operator tests only for replaced or
+re-implemented components, because semantic errors there can produce
+plausible but degraded output that end-to-end assessment may not reveal:
+
+- Sliding-window and dilated SDPA vs a dense-mask reference implementing
+  FlashAttention's documented window rule (`i - left <= j <= i + right`); WAM
+  dense masks vs the existing `mask_mod` definitions.
+- RMSNorm vs the Apex formula; RoPE vs float64 CPU computation if changed.
+- GatedDeltaNet: FLA chunk/recurrent kernels vs a short pure-PyTorch
+  recurrence; short convolution vs causal depthwise `F.conv1d`; gated norm vs
+  the vendored `rms_norm_ref`.
+
+**On demand, for debugging only:** if output quality is poor, run the same
+small input, seed, and text embeddings through one denoising step on CPU (FP32,
+PyTorch references substituted for FLA; the host has 246 GB RAM) and XPU, and
+compare per-block outputs with forward hooks to localize the fault.
+
+A CUDA capture (inputs, seed, text embeddings, first-step DiT output, final
+output) remains optional if the CUDA machine becomes accessible.
+
+### Decision required: first inference target
+
+**Selected 2026-11-05: Option A.** WAM (Option B) follows; shared work carries over.
+
+| Option | Pros | Cons |
+| --- | --- | --- |
+| A: video generation, `kairos_4b_config_DMD.py`, single process | 4-step distilled sampling; simplest pipeline; output is directly assessable video | Needs frame-blocked SDPA for long sequences; AWQ encoder by default |
+| B: WAM, LIBERO-Plus config, single process (no HTTP) | Short sequences allow dense-mask SDPA reusing existing mask definitions | More modules (`KairosDiTV2`, `mot.py`, mask builders); success-rate assessment needs the LIBERO-Plus simulator, a separate porting effort |
+
+Shared work for both: environment, FP64 probe, Apex RMSNorm dispatch, missing
+`import os`, XPU platform detection, device plumbing, runtime APIs, entry-point
+bootstrap, and GatedDeltaNet via installed `fla`.
+
+## Option A execution plan
+
+Target: [examples/inference.py](../examples/inference.py) +
+[kairos_4b_config_DMD.py](../kairos/configs/kairos_4b_config_DMD.py)
+(`KairosEmbodiedPipeline_DMD`, `KairosDiT`, 4 sampling steps), one XPU, one
+process. Update the checkboxes and add a [change.md](../change.md) entry as each
+step completes.
+
+### Step 1: assets and workload
+
+- [x] Download into `models/` at the paths used by the DMD config:
+      `Kairos/models/robot/kairos-robot-4B-480P-16fps-distilled.safetensors`,
+      `Wan2.1-T2V-14B/Wan2.1_VAE.pth`, and **unquantized**
+      `Qwen/Qwen2.5-VL-7B-Instruct` (AWQ variant only as a fallback). Ask the
+      user for download sources/credentials; `models/` does not exist yet.
+      Done by the user; the DiT is at
+      `models/Kairos-model/kairos-agi/kairos-sensenova-robot-4B-480P-distilled/kairos-robot-4B-480P-distilled.safetensors`
+      (path set in the XPU config). All shards open and read.
+- [x] Add a separate XPU config (e.g. `kairos_4b_config_DMD_xpu.py`) inheriting
+      the DMD settings, pointing to the unquantized encoder, with
+      `vram_management_enabled=True`. Do not modify the CUDA configs.
+      [kairos_4b_config_DMD_xpu.py](../kairos/configs/kairos_4b_config_DMD_xpu.py).
+- [x] Workload: [example_t2v_480P.json](../examples/example_t2v_480P.json)
+      (480x640, 81 frames, seed 0, no prompt rewriting). Smoke variant: the same
+      with `num_frames: 17`. Frame counts must be `4n+1`; H/W multiples of 16.
+      Smoke: [example_t2v_480P_smoke.json](../examples/example_t2v_480P_smoke.json).
+
+### Step 2: environment
+
+- [x] `uv venv` (uv is at `~/.local/bin/uv`) with Python 3.11, avoiding the
+      MMEngine lazy-import issue on 3.12. There is no `python` alias; use the
+      venv interpreter or `python3`.
+- [x] Install `torch`/`torchvision` from the PyTorch XPU wheel index (provides
+      `pytorch-triton-xpu`); confirm the wheel supports Arc Pro B60 per the
+      [PyTorch Intel GPU guide](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html).
+      **Use torch 2.14.1+xpu (triton-xpu 3.8.0), not 2.15:** triton-xpu 3.9
+      removed `tl.make_block_ptr`, which fla 0.4.0 kernels use (fla >= 0.5.2
+      drops it, but would change the GatedDeltaNet code vs NVIDIA).
+- [x] Install [docker/requirements.txt](../docker/requirements.txt) except
+      `autoawq`; install `flash-linear-attention==0.4.0` with `--no-deps` so it
+      cannot replace the XPU Triton with CUDA Triton. Do not install apex,
+      flash-attn, or SageAttention. Verify `triton` still resolves to the XPU build.
+- [x] Smoke tests: BF16 matmul, SDPA, a trivial Triton kernel, **FP64 and
+      complex64/complex128 arithmetic**. [smoke_test.py](../tools/xpu/smoke_test.py):
+      all pass; B60 reports `has_fp64=1`; RoPE-pattern complex128 ~3 ms/call at
+      25,200 tokens, so no RoPE change needed.
+- [x] Save the working versions as an XPU requirements file; add a change.md entry.
+      [requirements-xpu.txt](../requirements-xpu.txt).
+
+### Step 3: isolated operator checks (XPU vs CPU reference, small scripts)
+
+All in [op_checks.py](../tools/xpu/op_checks.py); all pass (2026-11-05).
+
+- [x] RMSNorm replacement vs the Apex formula (`x * rsqrt(mean(x^2) + eps) * weight`).
+      `torch.nn.RMSNorm` (same `weight` name and `eps`).
+- [x] Frame-blocked sliding-window SDPA vs a dense-mask reference implementing
+      FlashAttention's window rule `i - left <= j <= i + right`, including the
+      dilated rearrangement used by `SelfAttention.forward`.
+      Implemented as query-blocked SDPA in
+      [sdpa_attention.py](../kairos/modules/utils/sdpa_attention.py) (needs no
+      `L`). At 25,200 tokens, bf16: ~386 ms/call, +1.15 GiB peak.
+- [x] Installed `fla` GatedDeltaNet (chunk and recurrent), ShortConvolution,
+      and gated RMSNorm vs pure-PyTorch references (recurrence, causal depthwise
+      `F.conv1d`, vendored `rms_norm_ref`). Also the full layer called in chunks
+      with the vendored `Cache` (as in `DiTBlock`) vs a whole-sequence reference.
+- [x] `rope_apply` alternative in FP32, only if the FP64/complex smoke test
+      failed or is slow. Not needed; the exact `rope_apply` pattern matches on XPU.
+
+### Step 4: import-time fixes
+
+- [x] [flags.py](../kairos/modules/utils/flags.py): explicit XPU detection and a
+      small device helper; never alias XPU to CUDA or trigger MetaX patches.
+      Vendor `"Intel"` (after the MetaX/NVIDIA probes) and
+      `FLAGS_KAIROS_DEVICE_TYPE` (`cuda`/`xpu`/`cpu`).
+- [x] [kairos_dit.py](../kairos/modules/dits/kairos_dit.py) and
+      [kairos_dit_v2.py](../kairos/modules/dits/kairos_dit_v2.py): add `import os`;
+      use Apex `FusedRMSNorm` when importable, else a native RMSNorm with the same
+      `weight` parameter name and `eps`. Fallback is `torch.nn.RMSNorm`.
+- [x] `flash_attention` in `kairos_dit.py`: when FlashAttention/Sage are
+      unavailable, use plain SDPA for full attention and the Step 3 frame-blocked
+      SDPA for windows, instead of raising. (`kairos_dit_v2.py` still raises;
+      it is not on the Option A path.)
+- [x] Apply the RoPE precision change only if Step 3 required it. Not required.
+- Exit: `import kairos.modules.dits` succeeds on XPU; the checkpoint loads with
+  `strict_load`. **Met 2026-11-05** ("All keys matched"; `DiTBlock.forward`
+  is not compiled because `TORCHDYNAMO_DISABLE=1` now takes effect).
+
+### Step 5: device plumbing and runtime APIs
+
+- [x] Pass the selected device through [builder.py](../kairos/apis/builder.py),
+      [kairos_embodied_api.py](../kairos/apis/kairos_embodied_api.py) (defaults to
+      `"cuda"`), [kairos_embodied_pipeline_dmd.py](../kairos/pipelines/kairos_embodied_pipeline_dmd.py),
+      and [text_encoder_qwenvl.py](../kairos/modules/text_encoders/text_encoder_qwenvl.py).
+      `build_model_pipeline(cfg, device=None)`; the API default is now
+      `FLAGS_KAIROS_DEVICE_TYPE` (`"cuda"` on NVIDIA/MetaX). The pipeline and
+      encoder already receive `device`; with `vram_management_enabled` the
+      encoder is now constructed on CPU (bf16 encoder + DiT exceed 24 GB).
+- [x] Make `empty_cache`, `mem_get_info`, and `manual_seed` backend-aware in
+      [base_pipeline.py](../kairos/pipelines/base_pipeline.py) and the DMD pipeline.
+      Via `torch.get_device_module(self.device)`.
+- [x] Verify text-encoder offload: the encoder is attached as `pipe.prompter`;
+      `load_models_to_device` moves non-listed children to CPU, and
+      `QwenVLTextEncoder._get_qwen_prompt_embeds` moves itself back to the device.
+      Confirmed in the Step 7 runs: peak 15.85 GB (encoder phase), DiT phase
+      ~7.6-11.6 GB on device.
+
+### Step 6: entry point
+
+- [x] [inference.py](../examples/inference.py): device-aware `set_device`;
+      replace MMEngine `init_dist` (NCCL/CUDA internally) with a single-process
+      group on an XPU-supported backend (gloo or xccl) or a guarded no-dist path
+      after auditing rank/group queries; backend-aware `print_gpu_memory`;
+      synchronize the device around the timed region; make `import gptqmodel`
+      conditional (only needed for AWQ).
+      Non-CUDA uses a gloo group and asserts `WORLD_SIZE == 1`; xccl failed
+      with "oneCCL could not be initialized! Could not load any plugin" (needs
+      oneCCL setup before multi-XPU). CUDA still calls `init_dist`.
+      `print_gpu_memory` also prints peak memory and runs after inference.
+- [x] Keep [the CI inference copy](../.github/commons/examples/inference.py)
+      consistent if it is still used. Still used by the CUDA/MetaX CI only;
+      left unchanged (library changes are backward compatible).
+
+### Step 7: end-to-end run
+
+- [x] 17-frame smoke: finite, correctly shaped output; confirm device placement
+      and peak memory. (17, 480, 640, 3), plausible frames; peak 15.85 GB;
+      steady-state 36.9 s (4 steps at 2.04 s/it). First (warmup) call 57.7 s/it
+      due to Triton autotuning.
+- [x] Full 480P/81 frames: **user assesses video quality**. Record steady-state
+      latency (warmup excluded) and peak memory. Ran 2026-11-05:
+      `output/t2v/output.mp4`, (81, 480, 640, 3); steady-state 85.0 s (DiT
+      4 x 12.1 s, VAE decode 9.4 s, rest is encoder offload/encode); peak
+      15.85 GB. **User assessed quality as good (2026-11-05).**
+- [x] If quality is poor, run the CPU-vs-XPU per-block comparison
+      ([Validation strategy](#validation-strategy)). Not needed.
+- [x] change.md entry with versions, command, and results.
+
+### Step 8: NVIDIA regression
+
+- [x] Apex/FlashAttention/Sage remain preferred when present; original configs
+      and CUDA defaults unchanged. Static review done (2026-11-05): Apex is
+      still imported first, the attention dispatch order is unchanged (SDPA only
+      replaces the former `RuntimeError`), CUDA configs are untouched, the API
+      default resolves to `"cuda"`, and `inference.py` still calls `init_dist`
+      on CUDA. **CUDA run verified by the user on a separate machine
+      (2026-11-05).** Visible CUDA-side differences:
+      device synchronize around the timed region and an extra peak-memory line.
+
+### Codebase facts for the implementing agent
+
+- Single-process `KairosDiT` uses the **installed** `fla.layers.GatedDeltaNet`;
+  vendored `kairos.third_party.fla` TP variants are used only when `world > 1`.
+  If `fla` is missing, the failure is a later `NameError`.
+- `kairos_dit.py` imports `triton` and `fla.utils` at module import for a
+  MetaX-only RoPE kernel, so Triton must import cleanly on XPU.
+- `KairosDiT` window size passed to attention is `(L*window_size, L*window_size)`
+  with `L` = tokens per frame (1,200 at 480x640); dilation is a rearrangement
+  before the call.
+- [manage_libs.py](../kairos/third_party/manage_libs.py), run by
+  [inference.sh](../examples/inference.sh), skips SageAttention on non-CUDA.
+- `transformers==5.2.0` loads AWQ through `gptqmodel`; this is why
+  `inference.py` imports it.
+- [kairos_4b_config.py](../kairos/configs/kairos_4b_config.py) points to a
+  distilled checkpoint with the non-DMD pipeline; unconfirmed whether intended.
+  Not used by Option A.
+- Repository convention: dated entries in [change.md](../change.md) for every
+  local adaptation.
 
 ## First steps on the new machine
 
@@ -30,6 +316,7 @@ and its Triton dependencies, and quantized text-encoder loading.
       An uncommitted document does not appear automatically in another clone.
 - [ ] Record the Intel GPU model, device count, memory per device, OS/kernel,
       driver versions, Python version, and selected XPU PyTorch build.
+      (GPU, count, memory, kernel recorded 2026-11-05; Python/PyTorch pending.)
 - [ ] Record the exact launch command, input JSON, config, checkpoint versions,
       model paths, target resolution/frame count, and whether prompt rewriting
       or multi-device execution is required.
@@ -148,6 +435,7 @@ working package versions and installation sources.
 
 Test independently:
 
+0. FP64 and complex arithmetic on the target GPU.
 1. RMS normalization replacement, including checkpoint loading.
 2. Global, sliding-window, and dilated attention with representative masks.
 3. GatedDeltaNet chunk and recurrent modes, including cached state.
@@ -288,13 +576,16 @@ to porting both at once.
 
 ## Suggested handoff prompt
 
-> Read docs/XPU_MIGRATION.md and inspect the current working tree before changing
-> anything. We are migrating the examples/inference.py flow to this Intel XPU
-> machine. First establish hardware/software capabilities and the exact selected
-> config/checkpoint/input, then validate the attention and GatedDeltaNet kernel
-> risks. Aim for correct single-XPU inference before enabling optional features
-> or optimizing. Preserve checkpoint semantics and existing NVIDIA behavior;
-> distinguish verified results from assumptions.
+> Read docs/XPU_MIGRATION.md, especially "Revision 2026-11-05" and "Option A
+> execution plan", plus change.md, and check `git status`/`git log` before
+> changing anything. Continue the Intel XPU migration of examples/inference.py
+> with the DMD config on a single Arc Pro B60, starting at the first unchecked
+> step of the Option A checklist. Decisions already made: Option A first, SDPA
+> (no FlexAttention yet), unquantized Qwen2.5-VL with text-encoder offload, I
+> assess output quality myself, and only the cheap operator checks are required.
+> Do not redo the analysis. Preserve checkpoint semantics and NVIDIA behavior.
+> Tick checkboxes and add change.md entries as steps complete, and stop to ask
+> me before downloads that need credentials or anything destructive.
 
 ## References
 

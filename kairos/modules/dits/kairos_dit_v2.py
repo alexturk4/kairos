@@ -1,3 +1,5 @@
+import os
+import warnings
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,7 +7,14 @@ import math
 from typing import List, Tuple, Optional
 from einops import rearrange
 from transformers.activations import ACT2CLS
-from apex.normalization.fused_layer_norm import FusedRMSNorm
+try:
+    from apex.normalization.fused_layer_norm import FusedRMSNorm
+except ImportError:
+    # Same parameter name (`weight`), `eps` and formula as Apex.
+    FusedRMSNorm = nn.RMSNorm
+    if torch.cuda.is_available():
+        warnings.warn("KAIROS WARNING: CUDA is available but NVIDIA Apex is not importable; "
+                      "using torch.nn.RMSNorm instead of Apex FusedRMSNorm.")
 
 FLASH_ATTN_2_AVAILABLE = False
 FLASH_ATTN_3_AVAILABLE = False
