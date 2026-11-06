@@ -1,5 +1,5 @@
 import os
-import random
+import socket
 import sys
 import threading
 from typing import Any, Dict, Optional, Tuple
@@ -24,7 +24,9 @@ def _ensure_dist_init() -> None:
         os.environ['LOCAL_RANK'] = '0'
         os.environ['WORLD_SIZE'] = '1'
         os.environ['MASTER_ADDR'] = '127.0.0.1'
-        os.environ['MASTER_PORT'] = str(random.randint(20000, 65535))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            os.environ['MASTER_PORT'] = str(sock.getsockname()[1])
 
     init_dist(launcher='pytorch')
     rank, world_size = get_dist_info()

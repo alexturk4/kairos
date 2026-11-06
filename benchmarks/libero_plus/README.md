@@ -161,6 +161,33 @@ bash run.sh "Camera Viewpoints" "Sensor Noise"
 bash run.sh run2 run7
 ```
 
+### Selecting GPUs
+
+GPU IDs below are physical CUDA IDs (within the machine/container), not indices
+into an inherited `CUDA_VISIBLE_DEVICES` list. The launcher sets evaluation CUDA
+visibility, and each WAM worker sets its own CUDA visibility to its configured ID.
+Setting only `CUDA_VISIBLE_DEVICES` or an EGL device override therefore does not
+select the WAM inference GPUs.
+
+To use only GPUs 2 and 3 for both inference and evaluation:
+
+```bash
+WAM_GPU_IDS_OVERRIDE=2,3 EVAL_GPU_IDS_OVERRIDE=2,3 bash run.sh run2
+```
+
+This starts one WAM worker per GPU. To keep the default two workers per GPU, use
+`WAM_GPU_IDS_OVERRIDE=2,2,3,3` instead (requires memory for two model copies per GPU).
+Overrides apply to every selected category. With two evaluation GPUs, select
+`run1`, `run2`, `run3`, `run5`, or `run6`; `run4` requires four and `run7` eight.
+Explicit evaluation overrides fail rather than automatically selecting other
+GPUs if CUDA detects fewer devices than required. `EVAL_GPU_ID_MODE=as_is` skips
+this detection, but does not change the category's required GPU count.
+The evaluation scheduler also sets each rendering worker's EGL device using the
+selected evaluation GPU IDs and `LIBERO_EGL_DEVICE_ID_MODE`.
+
+These settings can also be placed in `.env`. Assignments there override values
+provided on the command line.
+
 ## 常用环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -170,7 +197,10 @@ bash run.sh run2 run7
 | `WAM_PORT` | `8005` | 与 LIBERO 的 8002 不同 |
 | `MODEL_ENDPOINT` | `http://127.0.0.1:${WAM_PORT}` | 评测连接地址 |
 | `WAM_GPU_IDS` | 按 category 配置 | WAM worker 绑定的 GPU；用 `bash run.sh --list` 查看 |
+| `WAM_GPU_IDS_OVERRIDE` | unset | Physical GPU IDs for WAM workers; overrides every category's defaults |
 | `EVAL_GPU_IDS` | 按 category 配置 | 仿真评测 GPU；用 `bash run.sh --list` 查看 |
+| `EVAL_GPU_IDS_OVERRIDE` | unset | Physical evaluation GPU IDs; no automatic fallback to other GPUs |
+| `EVAL_GPU_ID_MODE` | `auto` | `as_is` skips CUDA device detection/validation |
 | `NUM_GPUS` / `MAX_TASKS_PER_GPU` | 按 category 配置 | 并行评测槽位数；用 `bash run.sh --list` 查看 |
 | `DATASET_STATS_PATH` | `libero_plus_dataset_stats.json` | 归一化统计 |
 | `OUTPUT_ROOT` | `../../outputs/libero_plus` | 运行日志和缓存根目录 |

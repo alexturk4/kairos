@@ -82,7 +82,7 @@ CATEGORY_SPECS=(
 )
 
 # WAM server options. Per-category WAM_GPU_IDS and WAM_PRETRAINED_DIT are filled
-# from CATEGORY_SPECS inside run_category().
+# from CATEGORY_SPECS inside run_category(), unless WAM_GPU_IDS_OVERRIDE is set.
 export WAM_HOST="${WAM_HOST:-0.0.0.0}"
 export WAM_PORT="${WAM_PORT:-8005}"
 export WAM_CFG_PATH="${WAM_CFG_PATH:-${PROJECT_ROOT}/configs/libero_wam_infer_config.py}"
@@ -125,6 +125,15 @@ Examples:
   bash run.sh
   bash run.sh "Background Textures" "Sensor Noise"
   bash run.sh run1 run7
+  WAM_GPU_IDS_OVERRIDE=2,3 EVAL_GPU_IDS_OVERRIDE=2,3 bash run.sh run2
+
+GPU selection (physical CUDA IDs, not indices within CUDA_VISIBLE_DEVICES):
+  WAM_GPU_IDS_OVERRIDE       Override WAM workers for every selected category.
+                            Repeated IDs launch multiple workers on that GPU.
+  EVAL_GPU_IDS_OVERRIDE      Override evaluation GPUs; must expose enough GPUs
+                            for the selected category. No automatic remapping.
+  EVAL_GPU_ID_MODE=as_is     Skip evaluation GPU detection/validation.
+  CUDA_VISIBLE_DEVICES alone does not override the per-category GPU settings.
 EOF
 }
 
@@ -265,6 +274,12 @@ resolve_eval_gpu_ids() {
   if [[ "${requested_count}" =~ ^[0-9]+$ ]] && [[ "${requested_count}" -ge "${num_gpus}" ]]; then
     printf '%s\n' "${requested}"
     return 0
+  fi
+
+  if [[ -n "${EVAL_GPU_IDS_OVERRIDE:-}" ]]; then
+    echo "[gpu] ERROR: EVAL_GPU_IDS_OVERRIDE=${requested} exposes ${requested_count}/${num_gpus} required CUDA device(s); refusing to use other GPUs." >&2
+    echo "[gpu] Use EVAL_GPU_ID_MODE=as_is only if this detection is wrong." >&2
+    exit 2
   fi
 
   visible_count="$(detect_visible_gpu_count)"
@@ -409,7 +424,7 @@ run_category() (
   IFS='|' read -r run_job category wam_gpu_ids eval_gpus num_gpus max_tasks_per_gpu default_dit <<<"${spec}"
 
   export RUN_JOB="${run_job}"
-  export WAM_GPU_IDS="${wam_gpu_ids}"
+  export WAM_GPU_IDS="${WAM_GPU_IDS_OVERRIDE:-${wam_gpu_ids}}"
   export WAM_PRETRAINED_DIT="${WAM_PRETRAINED_DIT:-${default_dit}}"
   validate_checkpoint
   local requested_eval_gpus="${eval_gpus}"
