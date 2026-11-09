@@ -290,6 +290,159 @@ All in [op_checks.py](../tools/xpu/op_checks.py); all pass (2026-11-05).
       (2026-11-05).** Visible CUDA-side differences:
       device synchronize around the timed region and an extra peak-memory line.
 
+## Option B execution plan
+
+**Drafted 2026-11-06.** Target: WAM action inference on one Intel Arc Pro B60
+(24 GB), one process, using
+[run_wam_single_gpu.py](../benchmarks/libero_plus/run_wam_single_gpu.py).
+Start without the HTTP service or LIBERO-Plus simulator. Use the existing
+unquantized Qwen2.5-VL-7B-Instruct encoder; the user assesses inference results.
+This plan reuses the XPU environment and shared fixes recorded in Option A.
+Update these checkboxes and add a dated [change.md](../change.md) entry as work
+is completed. No model downloads are authorized by this plan; ask first if a
+required asset is missing or needs credentials.
+
+### Step 1: workload and local assets
+
+- [x] Confirm one B60 is selected and record the exact input, seed, inference
+  steps, config, checkpoint, VAE, and unquantized Qwen model paths. Reuse
+  the LIBERO-Plus WAM checkpoint and model paths when present; ask before
+  downloading any missing assets.
+- [x] Keep the existing WAM dimensions and checkpoint contract: video DiT,
+  action DiT, 8-value robot state, 32-step action horizon, and 7-value
+  action output. Do not substitute an encoder or alter model dimensions.
+- [x] Prepare a separate XPU WAM config inheriting the existing
+  [LIBERO-Plus WAM config](../benchmarks/libero_plus/configs/libero_wam_infer_config.py).
+  Set both DiTs to SDPA, keep single-process parallelism disabled, and
+  enable model offload if needed to fit the unquantized encoder and WAM
+  components in 24 GB. Leave the CUDA config unchanged.
+
+### Step 2: reuse the Option A environment and runtime work
+
+- [x] Use the verified Python 3.11 XPU environment and pins in
+  [requirements-xpu.txt](../requirements-xpu.txt): torch 2.14.1+xpu,
+  triton-xpu 3.8.0, and FLA 0.4.0. Do not reinstall CUDA dependencies or
+  change FLA versions as part of this step.
+- [x] Reuse Option A's explicit XPU device detection, device-aware builder and
+  pipeline APIs, gloo single-process behavior where a process group is
+  actually required, backend-aware cache/seed handling, RMSNorm fallback,
+  and `lazy_import=False` config loading. Audit this WAM call path for
+  unconditional rank/group queries before deciding whether it needs a
+  process group; do not start an HTTP service.
+- [x] Verify strict loading of the combined WAM checkpoint, including both
+  `video_dit.*` and `action_dit.*` weights. Preserve checkpoint keys and
+  shapes.
+
+### Step 3: SDPA and dense WAM masks
+
+- [x] Add an `sdpa` attention method for WAM in
+  [mot_mask_utils.py](../kairos/modules/dits/mot_mask_utils.py) and
+  [mot.py](../kairos/modules/dits/mot.py). Materialize dense boolean masks
+  from the existing region `mask_mod` definitions using
+  `torch.nn.attention.flex_attention.create_mask`; do not compile or use
+  FlexAttention for the first XPU run.
+- [x] Preserve FA, SWA, and DSWA video visibility; history-frame restrictions
+  and visibility; action-to-action visibility; action-with-video-cache;
+  and the existing video/action region shapes. Keep video-to-action
+  visibility masked as it is today. Use PyTorch SDPA with the correct
+  tensor layout and mask polarity.
+- [x] Remove the hard-coded CUDA autocast context from the active WAM path or
+  make it device-aware, retaining its intended FP32 computation. Keep
+  existing CUDA FlashAttention/FlexAttention dispatch and defaults intact.
+
+### Step 4: focused operator checks
+
+- [x] Add or extend a small check only for the replaced WAM mask/attention
+  component: compare each materialized mask with direct evaluation of its
+  existing `mask_mod`, then compare masked SDPA output against a CPU
+  reference on small tensors. Cover FA/SWA/DSWA and the history/action
+  regions used by the inference path.
+- [x] Run only cheap operator checks for components actually replaced. Do not
+  repeat Option A RMSNorm, RoPE, or FLA checks unless their implementation
+  changes. Record shape, dtype, device, and observed error.
+
+### Step 5: standalone single-process inference
+
+- [x] Adapt
+  [run_wam_single_gpu.py](../benchmarks/libero_plus/run_wam_single_gpu.py)
+  to select `xpu:0` while retaining its current CUDA behavior. Keep the
+  single-process execution path; do not launch the service, clients, or
+  simulator. Use the XPU config and synchronize/report memory through the
+  selected device backend.
+- [x] First run the existing deterministic synthetic-input smoke case and
+  confirm strict checkpoint loading, XPU placement, action shape `(1, 32,
+  7)`, and finite output. Treat synthetic input as a plumbing check only;
+  use a suitable local image/instruction for the user's result assessment.
+- [x] Keep Qwen unquantized. If memory is insufficient, investigate the
+  existing text-encoder/model offload path before proposing quantization;
+  ask before any download or destructive environment change.
+- [ ] Have the user assess the resulting WAM inference output. Record the
+  input/seed, action output or artifact, warmup and steady-state latency,
+  peak memory, and assessment. Do not claim LIBERO-Plus task success from
+  synthetic-input inference.
+
+### Step 6: regression and handoff
+
+- [x] Verify the default NVIDIA launcher/config and attention dispatch remain
+  unchanged; run a CUDA smoke if that hardware is available. Record any
+  limitation if runtime regression testing is unavailable.
+- [x] Add a dated [change.md](../change.md) entry with files changed, pinned
+  environment, launch command, validation, user assessment, and known gaps.
+
+**Explicitly deferred:** HTTP service portability, LIBERO-Plus simulator and
+benchmark success-rate evaluation, multi-XPU execution, quantization,
+FlexAttention/compilation, and performance optimization.
+
+### Progress 2026-11-09
+
+- Added `configs/libero_wam_infer_config_xpu.py` beneath `benchmarks/libero_plus`,
+  inheriting the CUDA model architecture with both attention methods set to
+  `sdpa`, CPU-first unquantized encoder loading/offload, and the existing VAE at
+  `models/Wan2.1-T2V-14B/Wan2.1_VAE.pth`. Config inheritance was checked against
+  both original DiT dictionaries; only their attention methods differ.
+- Runner selects CUDA when available, otherwise XPU, with explicit `--device`
+  and `--config` overrides. Timings are synchronized; iteration 1 is labelled
+  warmup and peak allocated accelerator memory is reported cumulatively.
+- `.venv/bin/python -m tools.xpu.op_checks --wam-only` passed 336 XPU vs CPU
+  float64 comparisons: FA/SWA/DSWA, four mask regions, history flags, zero
+  video/action-length cases, FP32 and BF16; batch 1, two heads, head dimension
+  16, 24 video tokens and four action tokens. Maximum absolute error:
+  FP32 `6.46e-7`, BF16 `8.31e-3`. Also checked DiTV2 full/window SDPA fallback
+  against CPU float64 separately. Existing CUDA attention defaults remain.
+- The user downloaded the matching checkpoint to
+  `models/Kairos-model/kairos-agi/kairos-4B-robot-LIBERO-plus/kairos-4B-robot-LIBERO-plus.safetensors`.
+  Strict loading of both DiTs succeeded. Environment unchanged: torch
+  `2.14.1+xpu`; one Intel Arc Pro B60 on `xpu:0`; no process group needed.
+  Encoder: `models/Qwen/Qwen2.5-VL-7B-Instruct` (unquantized).
+- Full inference exposed two existing offload-order assumptions. Robot-state
+  encoding now uses the proprioception encoder's actual device and returns its
+  output to the context device, rather than bringing the full DiT onto XPU
+  alongside Qwen. Action inference onloads the DiT before video preprocessing
+  and cache construction, not after them. Saved regression checks cover both
+  cases in `op_checks.py --wam-only` and pass for FP32/BF16 state encoding.
+- Workload: seed 50, NumPy `default_rng(50)` synthetic uint8 RGB image of shape
+  `(224, 448, 3)`, zero robot state `(1, 8)`, horizon 32, action mode,
+  one input frame, tiled VAE, CFG 8, empty negative prompt. Prompt:
+  `A video recorded from a robot's point of view executing the following instruction: pick up the object`.
+- One-step smoke passed: finite `(1, 32, 7)` actions, 171.48 s with initial
+  Triton compilation, peak allocated memory 15.64 GiB. Log:
+  `output/logs/wam_xpu_smoke.log`.
+- Three iterations of ten inference steps passed with finite `(1, 32, 7)`
+  actions each: 35.52 s warmup, then 30.16 s and 29.92 s steady-state
+  (mean 30.04 s). Peak allocated memory: 15.72 GiB, including model loading.
+  Log: `output/logs/wam_xpu_3x10.log`. Command:
+
+  ```bash
+  HF_HUB_DISABLE_PROGRESS_BARS=1 .venv/bin/python -u \
+    benchmarks/libero_plus/run_wam_single_gpu.py \
+    --device xpu:0 --iterations 3 --num-inference-steps 10
+  ```
+
+- Original CUDA config/launcher and optimized attention dispatch remain
+  unchanged. No CUDA device is available for runtime regression. Synthetic
+  inputs verify execution only: user assessment on meaningful inputs and
+  LIBERO-Plus success-rate evaluation remain outstanding, not claimed.
+
 ### Codebase facts for the implementing agent
 
 - Single-process `KairosDiT` uses the **installed** `fla.layers.GatedDeltaNet`;

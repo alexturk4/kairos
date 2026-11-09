@@ -5,6 +5,7 @@ RMSNorm fallback, sliding-window SDPA (incl. dilated rearrangement), and the
 installed fla GatedDeltaNet (chunk/recurrent kernels, ShortConvolution, gated
 RMSNorm, full layer with the vendored Cache), plus the exact RoPE pattern.
 """
+import argparse
 import time
 
 import torch
@@ -276,13 +277,146 @@ def test_gdn_layer():
         layer = layer.float()
 
 
+def test_wam_sdpa():
+    from kairos.modules.dits import mot
+    from kairos.modules.dits.mot_mask_utils import (
+        _build_region_mask_mod,
+        build_mot_attention_mask_info_dict_wrapper,
+    )
+
+    torch.manual_seed(0)
+    comparisons = 0
+    max_errors = {torch.float32: 0.0, torch.bfloat16: 0.0}
+    wrappers = {
+        'FA': mot.self_attention_fa_wrapper,
+        'SWA': mot.self_attention_swa_wrapper,
+        'DSWA': mot.self_attention_dswa_wrapper,
+    }
+    for video_len, action_len in ((24, 4), (24, 0), (0, 4)):
+        for history in (0, 1, 3):
+            for all_history in (False, True):
+                for restrict in (False, True):
+                    settings = dict(
+                        video_seq_len=video_len, action_seq_len=action_len,
+                        video_tokens_per_frame=2, num_history_frames=history,
+                        all_atten_history=all_history,
+                        restrict_history_query_to_history=restrict,
+                        window_size=2, dilated_length=3,
+                    )
+                    masks = build_mot_attention_mask_info_dict_wrapper(
+                        **settings, device=str(DEV), attn_method='sdpa',
+                    )
+                    for name, (mask, extra) in masks.items():
+                        region, mode = name.split('@')
+                        predicate, q_len, kv_len = _build_region_mask_mod(
+                            **settings, mask_type=region, video_atten_mode=mode,
+                        )
+                        expected_mask = torch.stack([
+                            torch.stack([
+                                predicate(torch.tensor(0), torch.tensor(0), torch.tensor(query_idx), torch.tensor(key_idx))
+                                for key_idx in range(kv_len)
+                            ]) for query_idx in range(q_len)
+                        ])
+                        assert torch.equal(mask.cpu().reshape(q_len, kv_len), expected_mask), name
+                        tensors = [torch.randn(1, length, 32) for length in (q_len, kv_len, kv_len)]
+                        for dtype, tolerance in ((torch.float32, 2e-5), (torch.bfloat16, 2e-2)):
+                            query, key, value = [tensor.to(DEV, dtype) for tensor in tensors]
+                            common = dict(
+                                num_heads=2, ctx_mask=mask, extra_attn_info=extra,
+                                use_gradient_checkpointing=False,
+                                use_gradient_checkpointing_offload=False,
+                                attn_method='sdpa',
+                            )
+                            if region == 'video_action_mixed':
+                                output = mot.self_attention_video_action_mixed_wrapper(
+                                    q_chunks=query.split((video_len, action_len), dim=1),
+                                    k_chunks=key.split((video_len, action_len), dim=1),
+                                    v_chunks=value.split((video_len, action_len), dim=1),
+                                    block_type=mode, **common,
+                                )
+                            else:
+                                output = wrappers[mode](q=query, k=key, v=value, **common)
+                            reference = F.scaled_dot_product_attention(
+                                *[tensor.cpu().double().reshape(1, -1, 2, 16).transpose(1, 2)
+                                  for tensor in (query, key, value)],
+                                attn_mask=expected_mask,
+                            ).transpose(1, 2).reshape(1, q_len, 32)
+                            torch.testing.assert_close(output.cpu().double(), reference, atol=tolerance, rtol=tolerance)
+                            max_errors[dtype] = max(max_errors[dtype], (output.cpu().double() - reference).abs().max().item())
+                            comparisons += 1
+    print(f"[OK] WAM masks and wrappers: {comparisons} comparisons; device={DEV}, heads=2, head_dim=16; max_abs_err={max_errors}")
+    results.append(True)
+
+
+def test_wam_offload():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from kairos.pipelines.kairos_embodied_wam_pipeline import (
+        KairosEmbodiedWAMPipeline,
+        process_robot_state_to_context,
+    )
+
+    for dtype in (torch.float32, torch.bfloat16):
+        encoder = nn.Sequential(nn.Linear(8, 16), nn.SiLU(), nn.Linear(16, 16)).to(dtype).eval()
+        pipe = SimpleNamespace(dit=SimpleNamespace(action_dit=SimpleNamespace(proprio_encoder=encoder)))
+        context = torch.randn(1, 5, 16, device=DEV, dtype=dtype)
+        state = torch.randn(1, 8)
+        context_mask = torch.ones(1, 5, device=DEV, dtype=torch.bool)
+        for state_mask in (None, torch.zeros_like(state, dtype=torch.bool)):
+            output = process_robot_state_to_context(pipe, state, state_mask, True, context, context_mask)
+            masked_state = state if state_mask is None else state * state_mask
+            reference = encoder(masked_state.to(dtype).unsqueeze(1))
+            torch.testing.assert_close(output['context'][:, -1:].cpu(), reference)
+            torch.testing.assert_close(output['context'][:, :5], context)
+            assert output['context'].device == context.device
+            assert next(encoder.parameters()).device.type == 'cpu'
+            assert output['context_mask'].shape == (1, 6)
+            assert output['context_mask'][0, -1].item() == (state_mask is None)
+
+    pipe = KairosEmbodiedWAMPipeline(device=str(DEV), vram_management_enabled=True)
+    pipe.dit = nn.Module()
+    pipe.dit.video_dit = nn.Linear(8, 8)
+    pipe.prompter = nn.Linear(8, 8).to(DEV)
+
+    class PreprocessingReached(Exception):
+        pass
+
+    def check_onload(**kwargs):
+        assert next(kwargs['dit'].parameters()).device == DEV
+        assert next(pipe.prompter.parameters()).device.type == 'cpu'
+        raise PreprocessingReached()
+
+    with patch('kairos.pipelines.kairos_embodied_wam_pipeline.mot_pre_video_dit', side_effect=check_onload):
+        try:
+            pipe.infer_action(
+                inputs_shared=dict(noise_action=None, first_frame_latents=None,
+                                   latents=None, fuse_vae_embedding_in_latents=True),
+                inputs_posi=dict(context=None, context_mask=None), inputs_nega={},
+                switch_DiT_boundary=0, progress_bar_cmd=None,
+            )
+        except PreprocessingReached:
+            pass
+        else:
+            raise AssertionError('Video preprocessing was not reached')
+    print('[OK] WAM offload: CPU proprioception with XPU context; DiT onload before video preprocessing')
+    results.append(True)
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--wam-only', action='store_true')
+    args = parser.parse_args()
     print(torch.__version__, torch.xpu.get_device_name(0))
-    test_rmsnorm()
-    test_sliding_window()
-    test_rope_pattern()
-    test_gated_delta_kernels()
-    test_short_conv_and_gated_norm()
-    test_gdn_layer()
-    test_sliding_window_production()
+    if args.wam_only:
+        test_wam_sdpa()
+        test_wam_offload()
+    else:
+        test_rmsnorm()
+        test_sliding_window()
+        test_rope_pattern()
+        test_gated_delta_kernels()
+        test_short_conv_and_gated_norm()
+        test_gdn_layer()
+        test_sliding_window_production()
     print("ALL PASSED" if all(results) else f"FAILED: {results.count(False)} of {len(results)}")
+    raise SystemExit(0 if all(results) else 1)

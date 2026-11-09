@@ -95,7 +95,7 @@ def real_flash_attention(
         attn_method='flex',
         return_clone=False):
 
-    if compatibility_mode or attn_method =='torch_compat':
+    if compatibility_mode or attn_method in ('torch_compat', 'sdpa'):
         q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
         k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
         v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
@@ -388,7 +388,7 @@ def self_attention_swa_wrapper(
     use_gradient_checkpointing,
     use_gradient_checkpointing_offload,
     attn_method):
-    if attn_method == 'flex':
+    if attn_method in ('flex', 'sdpa'):
         attn_out = flash_attention(
             q=q,
             k=k,
@@ -397,7 +397,7 @@ def self_attention_swa_wrapper(
             ctx_mask=ctx_mask,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            attn_method='flex',
+            attn_method=attn_method,
         )
     elif attn_method == 'flash':
         video_tokens_per_frame = extra_attn_info['video_tokens_per_frame']
@@ -432,7 +432,7 @@ def self_attention_dswa_wrapper(
     use_gradient_checkpointing_offload,
     attn_method):
 
-    if attn_method == 'flex':
+    if attn_method in ('flex', 'sdpa'):
         attn_out = flash_attention(
             q=q,
             k=k,
@@ -441,7 +441,7 @@ def self_attention_dswa_wrapper(
             ctx_mask=ctx_mask,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            attn_method='flex',
+            attn_method=attn_method,
         )
     elif attn_method == 'flash':
         tokens_per_frame = extra_attn_info['video_tokens_per_frame']
@@ -500,7 +500,7 @@ def self_attention_fa_wrapper(
     use_gradient_checkpointing,
     use_gradient_checkpointing_offload,
     attn_method):
-    if attn_method == 'flex':
+    if attn_method in ('flex', 'sdpa'):
         attn_out = flash_attention(
             q=q,
             k=k,
@@ -509,7 +509,7 @@ def self_attention_fa_wrapper(
             ctx_mask=ctx_mask,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            attn_method='flex',
+            attn_method=attn_method,
         )
     elif attn_method == 'flash':
         window_size = extra_attn_info['window_size']
@@ -543,7 +543,7 @@ def self_attention_video_action_mixed_wrapper(
     use_gradient_checkpointing_offload,
     block_type,
     attn_method):
-    if attn_method == 'flex':
+    if attn_method in ('flex', 'sdpa'):
         q_cat = torch.cat(q_chunks, dim=1)
         k_cat = torch.cat(k_chunks, dim=1)
         v_cat = torch.cat(v_chunks, dim=1)
@@ -555,7 +555,7 @@ def self_attention_video_action_mixed_wrapper(
             ctx_mask=ctx_mask,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            attn_method='flex',
+            attn_method=attn_method,
         )
     elif attn_method == 'flash':
         raise NotImplementedError()
@@ -565,6 +565,13 @@ def self_attention_video_action_mixed_wrapper(
 
 # ***************************
 # video-dit pre
+
+def _time_embedding_autocast(device_type):
+    # Only CUDA autocast accepts float32 as a target dtype; other backends warn and disable it.
+    if device_type == 'cuda':
+        return torch.amp.autocast('cuda', dtype=torch.float32)
+    return torch.amp.autocast(device_type, enabled=False)
+
 
 def mot_pre_video_dit(
     dit,
@@ -576,7 +583,7 @@ def mot_pre_video_dit(
     fuse_vae_embedding_in_latents=False,
     ):
 
-    with torch.amp.autocast('cuda', dtype=torch.float32):
+    with _time_embedding_autocast(latents.device.type):
         if dit.seperated_timestep and fuse_vae_embedding_in_latents:
 
             if timestep is None:
@@ -643,7 +650,7 @@ def mot_pre_action_dit(
             f"Action token length {seq_len} exceeds RoPE cache {dit.freqs.shape[0]}."
         )
 
-    with torch.amp.autocast('cuda', dtype=torch.float32):
+    with _time_embedding_autocast(action_tokens.device.type):
         t = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, timestep))
         t_mod = dit.time_projection(t).unflatten(1, (6, dit.dim))
 

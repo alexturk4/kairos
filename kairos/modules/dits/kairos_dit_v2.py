@@ -93,7 +93,10 @@ def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads
         x = sageattn(q, k, v)
         x = rearrange(x, "b n s d -> b s n d")
     else:
-        raise RuntimeError("do not use pytorch attention")
+        from kairos.modules.utils.sdpa_attention import sliding_window_sdpa
+        if return_attn_probs:
+            raise NotImplementedError("SDPA fallback does not return attention probabilities")
+        x = sliding_window_sdpa(q, k, v, window_size=window_size)
     return x
 
 

@@ -3,6 +3,51 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-09 - Single-XPU WAM portability and inference validation
+
+- Add an inherited LIBERO-Plus XPU config using SDPA for both DiTs and existing
+  CPU offload with the local VAE path. Leave the CUDA config and architecture
+  unchanged. WAM pipeline constructs the offloaded encoder on CPU, matching
+  the video-generation pipeline's existing loading policy.
+- Add `sdpa` dense masks from existing region predicates in
+  `kairos/modules/dits/mot_mask_utils.py`; connect all four WAM attention
+  wrappers in `mot.py`. Timestep-embedding autocast: CUDA keeps the original
+  `autocast('cuda', dtype=float32)` (FP32 time MLP); other devices disable
+  autocast, matching their previous effective behavior. Review fix: the first
+  version used `enabled=False` on CUDA too, which changed the CUDA time MLP
+  from FP32 to BF16.
+- Add the shared full/window SDPA fallback to `kairos_dit_v2.py` when optimized
+  attention libraries are unavailable; retain existing optimized dispatch.
+- Standalone runner accepts `--device`, auto-detects CUDA/XPU, selects the
+  corresponding default config, and reports synchronized per-iteration latency
+  and cumulative peak allocated memory. First iteration is labelled warmup.
+- Reproducible validation: `.venv/bin/python -m tools.xpu.op_checks --wam-only`.
+  336 mask/attention comparisons passed on B60 with torch `2.14.1+xpu`,
+  unchanged pinned environment; FP32 max error `6.46e-7`, BF16 `8.31e-3`
+  against CPU float64. Covers history flags, FA/SWA/DSWA, mixed/video/action/cache
+  regions, and video-only/action-only cases. Separate DiTV2 full/window checks
+  also passed. Config inheritance, local VAE resolution, and runner device
+  selection passed. Editor diagnostics reported no errors in touched Python.
+- After the user downloaded the matching LIBERO-Plus combined WAM checkpoint,
+  strict model loading succeeded. Real inference exposed two offload issues:
+  robot-state encoding must use the offloaded proprioception encoder's actual
+  device, and action inference must onload the DiT before video preprocessing
+  and cache construction. Fixed both in the WAM pipeline; added passing focused
+  regression checks to `op_checks.py --wam-only`.
+- One-step full-model smoke passed on `xpu:0`: finite `(1, 32, 7)` action,
+  171.48 s including initial compilation, peak allocated 15.64 GiB.
+- Full command:
+  `HF_HUB_DISABLE_PROGRESS_BARS=1 .venv/bin/python -u benchmarks/libero_plus/run_wam_single_gpu.py --device xpu:0 --iterations 3 --num-inference-steps 10`.
+  All three actions were finite with shape `(1, 32, 7)`. Warmup 35.52 s;
+  steady-state 30.16 s and 29.92 s (mean 30.04 s); peak allocated 15.72 GiB.
+  Log: `output/logs/wam_xpu_3x10.log`. Seed 50; synthetic RGB 224x448,
+  zero 8-value state, 32-step horizon, original instruction/CFG 8. Exact
+  asset paths and workload are recorded in the migration document.
+- No environment changes or substitute checkpoints. CUDA runtime regression
+  is unavailable on this XPU-only host. User assessment of meaningful action
+  outputs and LIBERO-Plus task success remain unverified; synthetic inference
+  establishes plumbing and memory fit, not policy quality.
+
 ## 2026-11-04 - LIBERO-Plus inference startup and configuration
 
 ### Changes
