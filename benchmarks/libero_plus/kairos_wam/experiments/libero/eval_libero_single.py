@@ -102,6 +102,10 @@ def _mixed_precision_to_model_dtype(mixed_precision: str) -> torch.dtype:
 def _resolve_eval_device(cfg: DictConfig) -> str:
     eval_device = cfg.EVALUATION.get("device")
     if eval_device is not None:
+        if str(eval_device).startswith("cuda") and not torch.cuda.is_available():
+            # Model inference runs on the WAM server; preprocessing can use the CPU.
+            logging.warning("EVALUATION.device=%s but CUDA is unavailable; using cpu", eval_device)
+            return "cpu"
         return str(eval_device)
     return "cuda" if torch.cuda.is_available() else "cpu"
 

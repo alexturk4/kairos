@@ -463,6 +463,297 @@ FlexAttention/compilation, and performance optimization.
 - Repository convention: dated entries in [change.md](../change.md) for every
   local adaptation.
 
+## Option C execution plan: LIBERO-Plus benchmark on XPU
+
+**Drafted 2026-11-09.** Goal: run the LIBERO-Plus closed-loop benchmark through
+[run.sh](../benchmarks/libero_plus/run.sh) with the WAM HTTP service on the four
+Arc Pro B60s, and compare per-category success rates with the CUDA reference
+([eval_libero_plus.png](../assets/evals/eval_libero_plus.png)). Prerequisites:
+Option B (standalone WAM on XPU, commit `f4f5b70`). The CUDA launcher, configs,
+and defaults must behave exactly as before; every change is either XPU-only
+configuration or a branch reached only when CUDA is unavailable. Ask before any
+download, `sudo` command, or long benchmark run. Update the checkboxes and add a
+dated [change.md](../change.md) entry as work is completed.
+
+### Architecture and findings (2026-11-09 audit)
+
+- Two processes/environments: WAM server (`uvicorn wam_service.server_multi_gpu`,
+  one model replica per entry in `WAM_GPU_IDS`) and the LIBERO-Plus evaluation
+  client (Hydra + robosuite 1.4.0 + MuJoCo 3.3.2 rendering through EGL). The
+  client sends pickled requests to `/infer`; the model runs only on the server.
+- Requests from the evaluation adapter match the Option B standalone workload:
+  [wam_external_model_adapter.py](../benchmarks/common/adapters/wam_external_model_adapter.py)
+  sends action mode, horizon 32, CFG 8, `tiled=True`, 224x448 input, and
+  `eval_num_inference_steps=10` (from `configs/train.yaml`).
+- Benchmark size: LIBERO-Plus has 10,030 tasks across 7 categories, one trial
+  per task (`NUM_TRIALS=1`; the `run.sh` default of 50 is wrong for LIBERO-Plus).
+  Episodes run up to 520 `libero_mix` steps plus 30 wait steps and replan every
+  10 steps, so up to about 52 requests per episode.
+- Cost estimate at the Option B speed (about 30 s per request with offload, one
+  worker per B60): 5-26 min per episode per worker, so roughly 16-48 episodes
+  per hour on four workers, or about 9-26 days for all 10,030 tasks. The
+  pilot (Step 6) replaces this estimate; scope is a user decision.
+- Machine facts: Ubuntu 25.10, Mesa 25.2.8 (`libEGL_mesa`, GLVND vendor
+  `50_mesa.json`), four B60 render nodes (`renderD128`-`renderD131`; PCI
+  `18:00.0`, `36:00.0`, `54:00.0`, `72:00.0`, the same order as `xpu:0`-`xpu:3`),
+  user in the `render` group, no NVIDIA libraries, 112 CPUs, 246 GB RAM. No
+  conda; use `uv`. A previous `~/.libero/config.yaml` exists; `run.sh`
+  overrides it with `LIBERO_CONFIG_PATH`.
+
+### XPU blockers found in the benchmark path
+
+| Location | Problem on XPU | Planned fix (CUDA-neutral) |
+|---|---|---|
+| [server_multi_gpu.py](../benchmarks/common/wam_service/server_multi_gpu.py) `_worker_main` | Pins workers only with `CUDA_VISIBLE_DEVICES`; every XPU worker would use `xpu:0`. | Also set `ZE_AFFINITY_MASK=<id>` before the worker imports torch. CUDA ignores it. |
+| [wam_infer_engine.py](../benchmarks/common/wam_service/wam_infer_engine.py) `_ensure_dist_init` | MMEngine `init_dist` is NCCL/CUDA-only. | Same as Option A: keep `init_dist` on CUDA; use a single-process gloo group otherwise. |
+| [run.sh](../benchmarks/libero_plus/run.sh) | `WAM_CFG_PATH` defaults to the CUDA (flex) config; the default worker layout `0,0,1,1` puts two replicas on one GPU. | Configuration only, in `.env`: XPU config, `WAM_GPU_IDS_OVERRIDE=0,1,2,3`. |
+| [run.sh](../benchmarks/libero_plus/run.sh) eval GPU detection | Counts devices with `torch.cuda` in the eval env (0 here). | Configuration only: `EVAL_GPU_ID_MODE=as_is`, `EVAL_GPU_IDS_OVERRIDE=0,1,2,3`. The scheduler derives slot count from this list, so `run4`/`run7` use four slots. |
+| [egl_preflight.sh](../benchmarks/common/scripts/egl_preflight.sh) | Defaults to `libEGL_nvidia.so.0` and fails without it. | Configuration only: `LIBERO_EGL_VENDOR_MODE=system` (Mesa). |
+| [eval_libero_single.py](../benchmarks/libero_plus/kairos_wam/experiments/libero/eval_libero_single.py) `_normalize_mujoco_egl_device_id` | Default `local` mode maps every eval worker to EGL device 0. | Configuration: `LIBERO_EGL_DEVICE_ID_MODE=physical`, after verifying the Mesa EGL device order (Step 3). |
+| `sim_libero.yaml` `EVALUATION.device: cuda` | The eval preprocessor calls `.to("cuda")`; the scheduler does not forward extra Hydra overrides to workers. | `_resolve_eval_device`: fall back to CPU only when the configured device is CUDA and CUDA is unavailable (previously a crash). |
+| [requirements-eval.txt](../benchmarks/libero_plus/requirements-eval.txt) | Pins `torch==2.7.1+cu128`. | Install the same version from the CPU wheel index; the eval client does not need an accelerator. |
+| Server environment | `.venv` lacks `fastapi`/`uvicorn`; `requirment_server.txt` is CUDA-only. | Add pinned `fastapi`, `uvicorn`, `starlette` to `.venv` and record them in [requirements-xpu.txt](../requirements-xpu.txt). |
+
+### Step 1: approvals and assets
+
+- [x] User installs the ImageMagick runtime (requires `sudo`):
+  `sudo apt install libmagickwand-7.q16-10`. LIBERO-Plus
+  `libero/libero/envs/env_wrapper.py` imports `wand` (ImageMagick) and
+  `skimage` at module level for its sensor-noise corruptions, so every category
+  needs them; original LIBERO did not. Fontconfig and expat runtimes are already
+  installed. The upstream `-dev` packages are needed only if `import wand` cannot
+  find the library.
+- [x] Clone [LIBERO-plus](https://github.com/sylvestf/LIBERO-plus) **outside** this
+  repository (for example `~/Work/LIBERO-plus`; `third_party/` is not ignored by
+  Git here) and record the commit hash. Set `LIBERO_PKG_ROOT` to it.
+- [x] With approval, download `assets.zip` from the
+  [LIBERO-Plus Hugging Face dataset](https://huggingface.co/datasets/Sylvest/LIBERO-plus/tree/main)
+  and unzip it to `${LIBERO_PKG_ROOT}/libero/libero/assets`. Verify the expected
+  directories (`new_objects`, `textures`, `scenes`, ...) and record its size and checksum.
+- [x] Confirm `libero/libero/benchmark/task_classification.json` exists and record
+  task counts per category (Step 6 also produces them with `CREATE_LISTS_ONLY=1`).
+  10,030 tasks: Background Textures 1,076, Robot Initial States 1,550, Camera
+  Viewpoints 1,599, Language Instructions 1,537, Sensor Noise 1,601, Objects
+  Layout 1,525, Light Conditions 1,142 (suites: spatial 2,402, object 2,518,
+  goal 2,591, libero_10 2,519).
+
+### Step 2: evaluation environment (CPU torch, no CUDA wheels)
+
+- [x] Create a Python 3.10 venv outside the repository, for example
+  `uv venv --python 3.10 ~/Work/venvs/libero-plus-eval`.
+- [x] Install `torch==2.7.1` and `torchvision==0.22.1` from
+  `https://download.pytorch.org/whl/cpu`, then the remaining
+  [requirements-eval.txt](../benchmarks/libero_plus/requirements-eval.txt) pins
+  without its two CUDA torch lines, then `pip install -e ${LIBERO_PKG_ROOT}` and
+  LIBERO-Plus `extra_requirements.txt`. Do not modify `requirements-eval.txt`.
+  Record the exact commands and any additional pins in
+  [change.md](../change.md).
+- [x] Import check: `libero.libero.benchmark`, `robosuite`, `mujoco`, `wand`,
+  `hydra`, and `kairoswam` on the `run.sh` `PYTHONPATH`.
+
+### Step 3: headless rendering on Intel (Mesa EGL)
+
+- [x] With `MUJOCO_GL=egl PYOPENGL_PLATFORM=egl`, check `eglQueryDevicesEXT()`.
+  Expect at least the four B60 devices, and possibly a software device. For each
+  index, query the DRM device file (`EGL_DRM_DEVICE_FILE_EXT`) and renderer
+  string. Confirm indices 0-3 are hardware B60 devices (`iris`), not `llvmpipe`,
+  and record the index-to-PCI mapping.
+- [x] Create one LIBERO-Plus environment per category (`OffScreenRenderEnv`, two
+  224x224 cameras), step dummy actions, and save frames. Visually confirm
+  textures, lighting, and camera perturbations render correctly.
+  (2026-11-10: first `libero_spatial` task of each category, 256x256 as in
+  `get_libero_env`, Mesa EGL device 3, 10 dummy steps; all 7 OK, 1.6-9.6 s per
+  env. Frames in `output/logs/libero_render/`; textures, sensor noise blur, and
+  camera shift visible. User review pending.)
+- [x] Run the `run.sh` preflight functions with `LIBERO_EGL_VENDOR_MODE=system`,
+  `LIBERO_EGL_DEVICE_ID_MODE=physical`, and GPU IDs `0,1,2,3`.
+  (2026-11-10: system GLVND, 5 EGL devices, render contexts OK on 0-3.)
+- [ ] Fallback only if Mesa EGL fails: `MUJOCO_GL=osmesa` (CPU rendering; needs
+  `libosmesa6`, which requires `sudo`). Record which backend was used, because
+  rendering can affect results.
+
+### Step 4: WAM service on XPU
+
+- [x] Install the server packages into `.venv` (`fastapi==0.128.0`,
+  `uvicorn==0.40.0`, `starlette==0.50.0` per
+  [requirment_server.txt](../benchmarks/common/requirment_server.txt)), and add
+  them to [requirements-xpu.txt](../requirements-xpu.txt). Do not install
+  anything else from `requirment_server.txt`.
+- [x] Apply the two server fixes from the blocker table (`ZE_AFFINITY_MASK`; gloo
+  instead of `init_dist` when CUDA is absent). Leave the CUDA branches as they are.
+- [x] Single-worker smoke: start the server with
+  `WAM_CFG_PATH=benchmarks/libero_plus/configs/libero_wam_infer_config_xpu.py`
+  and `WAM_GPU_IDS=0`. Wait for `/health`, post the Option B synthetic request,
+  and compare the action with the standalone runner (same seed; expect a close
+  match). Record load time and per-request latency.
+- [x] Four-worker smoke: `WAM_GPU_IDS=0,1,2,3`. Confirm each worker uses a
+  distinct B60 (`xpu-smi` or per-device memory), concurrent requests succeed,
+  and host RAM stays within limits (offload keeps CPU copies of Qwen and the DiTs
+  per worker).
+
+### Step 5: evaluation client fix and single-task end-to-end run
+
+- [x] Apply the `_resolve_eval_device` CPU fallback (CUDA-unavailable branch only).
+- [x] Create `benchmarks/libero_plus/.env` from `env.example` (Git-ignored):
+  `SERVER_PYTHON`/`KAIROS_WAM_PYTHON=.venv/bin/python`, `EVAL_PYTHON`,
+  `LIBERO_PKG_ROOT`, `KAIROS_MODEL_DIR`, `WAM_CFG_PATH` (XPU config),
+  `WAM_GPU_IDS_OVERRIDE=0,1,2,3`, `EVAL_GPU_IDS_OVERRIDE=0,1,2,3`,
+  `EVAL_GPU_ID_MODE=as_is`, `LIBERO_EGL_VENDOR_MODE=system`,
+  `LIBERO_EGL_DEVICE_ID_MODE=physical`, `NUM_TRIALS=1`.
+- [x] Run one task with one trial directly through `eval_libero_single.py` against
+  a one-worker server. Save the rollout video. Confirm the episode completes,
+  actions are finite, and a results JSON is written. The user reviews the video.
+  Record the number of requests, time per request, and episode time.
+  (2026-11-10: `libero_mix`, Background Textures, task 0, server on `xpu:0`,
+  EGL device 0. **Success** at about step 107 of 550: 8 requests, `infer_ms`
+  28.3-34.7 s (median 28.4 s), episode 243 s, eval client 1.9 GB RSS. Results
+  and video in `output/libero_plus_e2e/libero_mix/Background_Textures/`.
+  Video review by the user pending.)
+
+### Step 6: pilot and scope decision
+
+- [x] `CREATE_LISTS_ONLY=1 bash run.sh <category>` for all seven categories;
+  record task counts.
+  (2026-11-10: generated with `run_libero_plus_by_category.py --create-lists-only`
+  directly, the call `run.sh` makes, to avoid seven server loads; it needs
+  `LIBERO_PKG_ROOT`. `output/libero_plus_pilot/category_task_lists/`: counts
+  match `task_classification.json`, 10,030 total.)
+- [x] Pilot: one category, a fixed small task subset (for example the first 20
+  task IDs, or a stratified sample by difficulty from `task_classification.json`),
+  four workers. Measure episodes per hour, server utilization, and success rate;
+  check that results and `summarize_results.py` output are produced.
+  (2026-11-10: Background Textures, `libero_mix` task IDs 0-19 (all
+  `libero_spatial`), 4 WAM workers on `xpu:0-3`, 4 eval slots on EGL 0-3, via
+  `/tmp/libero_pilot.sh`, which mirrors `run.sh` `run_category` but calls
+  `run_libero_parallel_test.sh` on a 20-line task file, because
+  `run_libero_manager.py` always regenerates the full category list.
+  **20/20 success**; episodes 144-239 s (median 186 s); 1,196 s wall time,
+  about 60 episodes/hour. 160 requests, all OK, no queueing. Mean request time
+  differs by card: `xpu:0` 29.7 s, `xpu:1` 29.9 s, `xpu:2` 17.2 s, `xpu:3`
+  17.3 s (single NUMA node; cause not yet profiled). Results, videos, per-task
+  logs, and summary in `output/libero_plus_pilot/`. Not representative of the
+  category: all 20 tasks are from the first suite and succeeded early;
+  failing episodes run to 550 steps, about 55 requests.)
+- [x] **Decision (user):** full benchmark, a fixed stratified subset per category,
+  or performance work first. If needed, candidate optimizations are: caching text
+  embeddings per prompt (the prompt is constant within an episode), avoiding Qwen
+  onload/offload per request, or splitting the encoder and DiTs across XPUs.
+  (2026-11-10: user accepted the single-task run and the 20/20 pilot as the
+  initial functionality check, 95% Wilson interval 84-100% on these tasks; no
+  full benchmark. Step 7 is not planned; the optimizations remain candidates.)
+  Profile one request (text encoding, offload transfers, DiT steps, VAE) before
+  choosing. Implement any optimization as a separate, validated step.
+
+### Step 7: benchmark run and comparison
+
+- [ ] Run the selected categories/subset with `bash run.sh <category>`, keeping
+  `.env`, the commit hash, LIBERO-Plus commit, and asset checksum fixed for the
+  whole run. Use `START_FROM` to resume after interruptions.
+- [ ] Summarize with `summarize_results.py`. Compare per-category success with the
+  CUDA reference. Report sample size and uncertainty for subsets; do not present
+  subset results as full-benchmark scores.
+- [ ] Investigate material gaps before attributing them to XPU numerics
+  (rendering backend, offload, BF16 SDPA vs flex). If needed, compare a few
+  fixed-seed episodes against a CUDA run of the same tasks, if CUDA hardware
+  is available.
+
+### Step 8: regression and handoff
+
+- [x] Confirm by diff that the CUDA paths are unchanged: `run.sh` defaults, CUDA
+  configs, NVIDIA EGL default mode, `CUDA_VISIBLE_DEVICES` pinning, and
+  `init_dist` on CUDA. A CUDA smoke run is optional, if hardware is available.
+  (2026-11-10: tracked code changes are only the three blocker-table fixes and
+  the `requirements-xpu.txt` pins; `run.sh`, `egl_preflight.sh`, and all configs
+  are unmodified. CUDA smoke run not done.)
+- [ ] Optional: add a commented XPU block to
+  [env.example](../benchmarks/libero_plus/env.example).
+- [x] Dated [change.md](../change.md) entry: files changed, environments and pins,
+  LIBERO-Plus commit and assets, `.env` (without secrets), commands, timings,
+  results, and known gaps.
+
+**Explicitly deferred:** RoboTwin, multi-XPU tensor/CFG parallelism,
+quantization, FlexAttention/compilation, and any optimization not approved at
+the Step 6 decision.
+
+### Progress 2026-11-09 (Option C)
+
+- LIBERO-Plus cloned beside the user's LIBERO at `/home/nahuja/Work/pai/LIBERO-plus`
+  (commit `4976dc3`). Added an untracked empty `libero/__init__.py`; without it
+  the editable install finds no packages (the user's LIBERO clone needed the same).
+- `assets.zip` (6,395,849,578 bytes, SHA-256
+  `96764a4bfbdaea98d4411598caeab235458318fe0f549611b93d1a323027b3cf`, verified)
+  stores files under a long `inspire/.../LIBERO-plus-0/assets/` prefix. It was
+  moved to `libero/libero/assets` (9.5 GB, 448,799 files, expected directories).
+  `assets.zip` remains in the clone and can be deleted.
+- Eval venv `/home/nahuja/Work/pai/LIBERO-plus/.venv`, CPython 3.10.20:
+  `uv pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cpu`;
+  then `requirements-eval.txt` without its torch lines, plus `wand==0.7.2`,
+  `scikit-image==0.25.2`, `future==0.18.2`, `cloudpickle==2.1.0`
+  (the last two are LIBERO-Plus pins that `bddl`/LIBERO need but are missing from
+  `requirements-eval.txt`); `uv pip install --no-deps -e .`. No NVIDIA packages.
+  Import check is blocked: `wand` needs `libmagickwand-7.q16-10` (user `sudo`).
+- Mesa EGL: 5 devices. EGL 0-3 are B60s (`Mesa Intel(R) Arc(tm) Pro B60 Graphics
+  (BMG G21)`), EGL 4 is `llvmpipe`. EGL order is the reverse of PCI/XPU order:
+  EGL 0 = `72:00.0` (`xpu:3`), 1 = `54:00.0`, 2 = `36:00.0`, 3 = `18:00.0` (`xpu:0`).
+  This only changes which card renders; IDs 0-3 never select `llvmpipe`.
+- Server: `fastapi`/`uvicorn`/`starlette` pins added to `.venv` and
+  [requirements-xpu.txt](../requirements-xpu.txt). One worker on `xpu:0`:
+  gloo group created, the synthetic request returns finite `(1, 32, 7)` actions
+  **bit-identical** to the standalone pipeline on `xpu:1`, deterministic across
+  requests, 34.4 s first and 28.3-28.5 s steady. Four workers (`0,1,2,3`): one
+  replica per B60 (about 11.6 GB device memory each by `xpu-smi`), 8 concurrent
+  requests from 4 clients all bit-identical to the reference, 18-36 s per
+  request, host RAM about 129 GB of 246 GB. Logs:
+  `output/logs/wam_server_xpu_{1w,4w}.log`.
+- Latency breakdown from the server log: the 10 denoising steps take about 0.3 s
+  and VAE encoding under 0.1 s, so nearly all of the ~28 s per request is
+  per-request model onload/offload and Qwen text encoding. This dominates the
+  Step 6 cost estimate.
+- `.env` created beside `run.sh` (Git-ignored), with `WAM_HOST=127.0.0.1` because
+  the service unpickles request bodies (`run.sh` defaults to `0.0.0.0`).
+
+### Progress 2026-11-10 (Option C import check)
+
+- ImageMagick still not installed (`libmagickwand-7.q16-10` candidate
+  `8:7.1.2.3+dfsg1-1ubuntu0.1`); `wand` cannot load, so `libero.libero.envs`,
+  `libero.libero.benchmark`, `libero_utils`, and `eval_libero_single` fail.
+- Import check otherwise passes: `mujoco 3.3.2`, `robosuite 1.4.0`,
+  `hydra 1.2.0`, `skimage`, `kairoswam`, `libero_plus_eval_utils`. Two packages
+  missing from `requirements-eval.txt` were added to the eval venv:
+  `gitpython==3.1.53` (+`gitdb`, `smmap`) and `rich==14.0.0`.
+- `torch.load` blocker: LIBERO-Plus `get_task_init_states()` uses the torch 2.7.1
+  default `weights_only=True`; all 206 sampled init files (of 4,320) fail on
+  `numpy.core.multiarray._reconstruct`, `numpy.ndarray`, `numpy.dtype`, and load
+  with `weights_only=False`. This is not XPU-specific. Fix pending a user decision.
+- ImageMagick installed (`libmagickwand-7.q16-10` 8:7.1.2.3+dfsg1-1ubuntu0.1).
+  `wand.image`, `libero.libero.envs`, `libero.libero.benchmark`, and
+  `experiments.libero.libero_utils` now import. `eval_libero_single` imports
+  `action_ensembler` from its own directory, which resolves when run as a script
+  (as the scheduler does); the diagnostic import-as-module failure is not a bug.
+- **New blocker (not XPU-specific):** the Kairos harness calls
+  `get_benchmark_dict()["libero_mix"](category_value=...)` (and base suites with
+  `category_value`) in `eval_libero_single.py` and `run_libero_manager.py`.
+  Upstream LIBERO-Plus `4976dc3` (all commits checked) has no `category_value`
+  argument and no `libero_mix` entry in `libero_task_map`, so
+  `LIBERO_MIX()` raises `KeyError: 'libero_mix'`. The CUDA machine's clone is
+  locally patched (its `torch.load` lines are 28 lines later than upstream), so
+  the same patch is needed here to keep task IDs and order identical to the
+  reference. Waiting for the user's `git diff` from that clone.
+- Render check (Step 3) passed with base-suite tasks, loading init states with
+  `weights_only=False` in a diagnostic script only (clone unchanged).
+- Resolved: the user's CUDA-machine clone is the same upstream commit
+  (`4976dc3`) with an uncommitted patch to `README.md` and
+  `libero/libero/benchmark/__init__.py`, plus an untracked
+  `tests/test_benchmark_compat.py`. The patch adds `libero_mix` (the four
+  classified suites concatenated in `task_classification.json` order, appended
+  after the existing suites so their task orders are unchanged), an optional
+  `category_value` filter that keeps suite order, and `weights_only=False` on
+  both init-state loaders. Applied unchanged with `git apply` (copy kept in
+  `/home/nahuja/Work/pai/libero_plus_cuda/`); the compatibility tests pass
+  (78 passed). Import check now passes for every module, including
+  `eval_libero_single`; `libero_mix` has 10,030 tasks and task 0 init states
+  load as a `(50, 92)` array.
+
 ## First steps on the new machine
 
 - [ ] Transfer this document and any required uncommitted source/config changes.

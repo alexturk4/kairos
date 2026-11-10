@@ -3,6 +3,56 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-09 - LIBERO-Plus on XPU: WAM service and evaluation setup (in progress)
+
+- `benchmarks/common/wam_service/server_multi_gpu.py`: workers also set
+  `ZE_AFFINITY_MASK=<id>` next to `CUDA_VISIBLE_DEVICES`, so each XPU worker
+  gets its own B60. CUDA ignores the variable.
+- `benchmarks/common/wam_service/wam_infer_engine.py`: CUDA keeps MMEngine
+  `init_dist`; other devices create a single-process gloo group (as in
+  `examples/inference.py`), because `init_dist` is NCCL/CUDA-only.
+- `benchmarks/libero_plus/kairos_wam/experiments/libero/eval_libero_single.py`:
+  if `EVALUATION.device` is CUDA but CUDA is unavailable, preprocessing uses
+  the CPU (previously a crash). The scheduler does not forward Hydra overrides
+  such as `EVALUATION.device=cpu`; the model still runs on the WAM server.
+- `requirements-xpu.txt`: add `fastapi==0.128.0`, `starlette==0.50.0`,
+  `uvicorn==0.40.0` for the service.
+- Validation: one-worker and four-worker servers on B60s return actions
+  bit-identical to the standalone pipeline; details, environment, assets, and
+  EGL mapping are in docs/XPU_MIGRATION.md (Option C progress). The local
+  `benchmarks/libero_plus/.env` is Git-ignored. Remaining: ImageMagick runtime
+  (`sudo`), rendering checks, single-task run, pilot, and benchmark.
+- 2026-11-10: eval venv also needs `gitpython==3.1.53` (`kairoswam` normalizer
+  imports `git`) and `rich==14.0.0` (`kairoswam` logging); neither is in
+  `requirements-eval.txt`. Installed into the LIBERO-Plus venv only. LIBERO-Plus
+  `get_task_init_states()` calls `torch.load()` without `weights_only`; with
+  torch 2.7.1 (CUDA or CPU) all init files fail (pickled NumPy arrays). Fix
+  pending a user decision.
+- 2026-11-10: with ImageMagick installed, all eval-client imports pass. The
+  harness needs `libero_mix` and a `category_value` argument in LIBERO-Plus
+  `benchmark/__init__.py`; upstream `4976dc3` has neither (`KeyError:
+  'libero_mix'`). The CUDA reference clone is locally patched; waiting for that
+  diff instead of reconstructing it.
+- 2026-11-10: applied the CUDA machine's LIBERO-Plus patch (same base
+  `4976dc3`; adds `libero_mix`, `category_value`, and `weights_only=False`) and
+  its `tests/test_benchmark_compat.py` to the local clone (outside this repo);
+  78 tests pass. Eval imports and the `run.sh` EGL preflight (system GLVND,
+  devices 0-3) pass.
+- 2026-11-10: first end-to-end LIBERO-Plus episode on XPU (`libero_mix`,
+  Background Textures, task 0, one-worker server on `xpu:0`): success after 8
+  requests (median 28.4 s each), 243 s. No code changes were needed.
+- 2026-11-10: Step 6 pilot (Background Textures, `libero_mix` tasks 0-19,
+  four XPU workers): 20/20 success, 1,196 s, about 60 episodes/hour. Mean
+  request time is about 30 s on `xpu:0`/`xpu:1` and 17 s on `xpu:2`/`xpu:3`.
+  The full-category task lists are generated (10,030 tasks). No code changes.
+- 2026-11-10: user accepted the single-task run and pilot as the initial
+  functionality check; no full benchmark. Known gaps: success rate only on 20
+  tasks of one instruction; CUDA runtime regression not run; the
+  `xpu:0`/`xpu:1` vs `xpu:2`/`xpu:3` latency gap is unprofiled; the eval client
+  depends on the CUDA machine's uncommitted LIBERO-Plus patch (see
+  docs/XPU_MIGRATION.md); `requirements-eval.txt` lacks `gitpython`, `rich`,
+  `future`, `cloudpickle`, `wand`, and `scikit-image`.
+
 ## 2026-11-09 - Single-XPU WAM portability and inference validation
 
 - Add an inherited LIBERO-Plus XPU config using SDPA for both DiTs and existing

@@ -26,3 +26,8 @@ pillow==11.1.0
 safetensors==0.8.0
 tokenizers==0.22.2
 transformers==5.2.0
+
+# WAM HTTP service (benchmarks/common/wam_service)
+fastapi==0.128.0
+starlette==0.50.0
+uvicorn==0.40.0
