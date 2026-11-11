@@ -161,6 +161,16 @@ bash run.sh "Camera Viewpoints" "Sensor Noise"
 bash run.sh run2 run7
 ```
 
+To run only the first 5 tasks in each selected category:
+
+```bash
+bash run.sh --max-tasks 5 run2 run7
+```
+
+The limit must be a positive integer. Omit it to run all tasks; categories with
+fewer tasks run all available tasks. This limits tasks, not trials per task or
+concurrent GPU workers.
+
 ### Selecting GPUs
 
 GPU IDs below are physical CUDA IDs (within the machine/container), not indices
@@ -177,11 +187,10 @@ WAM_GPU_IDS_OVERRIDE=2,3 EVAL_GPU_IDS_OVERRIDE=2,3 bash run.sh run2
 
 This starts one WAM worker per GPU. To keep the default two workers per GPU, use
 `WAM_GPU_IDS_OVERRIDE=2,2,3,3` instead (requires memory for two model copies per GPU).
-Overrides apply to every selected category. With two evaluation GPUs, select
-`run1`, `run2`, `run3`, `run5`, or `run6`; `run4` requires four and `run7` eight.
-Explicit evaluation overrides fail rather than automatically selecting other
-GPUs if CUDA detects fewer devices than required. `EVAL_GPU_ID_MODE=as_is` skips
-this detection, but does not change the category's required GPU count.
+Overrides apply to every selected category. The number of evaluation GPU IDs
+sets the number of parallel evaluation GPUs (`NUM_GPUS`). If CUDA detects fewer
+devices than listed, the launcher fails rather than selecting other GPUs.
+`EVAL_GPU_ID_MODE=as_is` skips this check.
 The evaluation scheduler also sets each rendering worker's EGL device using the
 selected evaluation GPU IDs and `LIBERO_EGL_DEVICE_ID_MODE`.
 
@@ -200,8 +209,9 @@ provided on the command line.
 | `WAM_GPU_IDS_OVERRIDE` | unset | Physical GPU IDs for WAM workers; overrides every category's defaults |
 | `EVAL_GPU_IDS` | 按 category 配置 | 仿真评测 GPU；用 `bash run.sh --list` 查看 |
 | `EVAL_GPU_IDS_OVERRIDE` | unset | Physical evaluation GPU IDs; no automatic fallback to other GPUs |
-| `EVAL_GPU_ID_MODE` | `auto` | `as_is` skips CUDA device detection/validation |
-| `NUM_GPUS` / `MAX_TASKS_PER_GPU` | 按 category 配置 | 并行评测槽位数；用 `bash run.sh --list` 查看 |
+| `EVAL_GPU_ID_MODE` | `auto` | `as_is` skips the CUDA visibility check |
+| `NUM_GPUS` | `EVAL_GPU_IDS` 中的 GPU 数量 | 并行评测 GPU 数；自动计算 |
+| `MAX_TASKS_PER_GPU` | `1` | 每张评测 GPU 上的并发任务数 |
 | `DATASET_STATS_PATH` | `libero_plus_dataset_stats.json` | 归一化统计 |
 | `OUTPUT_ROOT` | `../../outputs/libero_plus` | 运行日志和缓存根目录 |
 | `EVAL_OUTPUT_ROOT` | `${OUTPUT_ROOT}/eval` | category 批次输出根目录 |

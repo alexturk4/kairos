@@ -43,7 +43,10 @@ def create_task_file(
     category_values: list[str] | None = None,
     run_all_categories: bool = False,
     include_libero_mix: bool = True,
+    max_tasks_per_category: int | None = None,
 ) -> Path:
+    if max_tasks_per_category is not None and max_tasks_per_category <= 0:
+        raise ValueError("max_tasks_per_category must be a positive integer")
     benchmark_dict = benchmark.get_benchmark_dict()
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -66,17 +69,23 @@ def create_task_file(
     total_tasks = 0
     with output_file.open("w", encoding="utf-8") as f:
         for cat in categories:
+            category_tasks = 0
             print(f"\n[category] {cat}")
             for suite_name in suites:
                 task_suite = benchmark_dict[suite_name](category_value=str(cat))
                 n_tasks = int(task_suite.n_tasks)
+                if max_tasks_per_category is not None:
+                    n_tasks = min(n_tasks, max_tasks_per_category - category_tasks)
                 print(f"  {suite_name}: {n_tasks} tasks")
                 for task_id in range(n_tasks):
                     f.write(f"{suite_name},{task_id},{cat}\n")
                     total_tasks += 1
+                category_tasks += n_tasks
             if use_mix:
                 task_suite = benchmark_dict["libero_mix"](category_value=str(cat))
                 n_tasks = int(task_suite.n_tasks)
+                if max_tasks_per_category is not None:
+                    n_tasks = min(n_tasks, max_tasks_per_category - category_tasks)
                 print(f"  libero_mix: {n_tasks} tasks")
                 for task_id in range(n_tasks):
                     f.write(f"libero_mix,{task_id},{cat}\n")
@@ -216,6 +225,7 @@ def main(cfg: DictConfig):
         category_values=category_values,
         run_all_categories=run_all_categories,
         include_libero_mix=bool(manager.get("include_libero_mix", True)),
+        max_tasks_per_category=manager.get("max_tasks_per_category"),
     )
 
     OmegaConf.save(config=cfg, f=str(output_dir / "manager_config.yaml"))

@@ -44,7 +44,10 @@ def generate_category_task_lists(
     task_suite_names: list[str],
     categories: list[str],
     include_libero_mix: bool,
+    max_tasks_per_category: int | None = None,
 ) -> dict[str, Path]:
+    if max_tasks_per_category is not None and max_tasks_per_category <= 0:
+        raise ValueError("max_tasks_per_category must be a positive integer")
     lists_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for cat in categories:
@@ -56,6 +59,7 @@ def generate_category_task_lists(
             category_values=[cat],
             run_all_categories=True,
             include_libero_mix=include_libero_mix,
+            max_tasks_per_category=max_tasks_per_category,
         )
         paths[cat] = out_file
     return paths
@@ -69,6 +73,7 @@ def run_manager_batch(
     manager_args: list[str],
     cwd: Path,
     create_only: bool,
+    max_tasks_per_category: int | None = None,
 ) -> None:
     escaped_cat = str(category).replace("'", "\\'")
     cmd = [
@@ -81,6 +86,8 @@ def run_manager_batch(
         f"MULTIRUN.create_only={'true' if create_only else 'false'}",
         *manager_args,
     ]
+    if max_tasks_per_category is not None:
+        cmd.append(f"+MULTIRUN.max_tasks_per_category={max_tasks_per_category}")
     print("\n" + "=" * 72)
     print(f"[batch] category={category!r}")
     print(f"[batch] task_file={task_file}")
@@ -126,6 +133,13 @@ def main() -> None:
         help="Also append libero_mix when base suites are listed (usually off for mix-only).",
     )
     parser.add_argument(
+        "--max-tasks",
+        dest="max_tasks_per_category",
+        type=int,
+        default=None,
+        help="Keep the first N tasks per category; default = all tasks.",
+    )
+    parser.add_argument(
         "--create-lists-only",
         action="store_true",
         help="Only generate per-category tasks_*.txt under lists-dir, do not run eval.",
@@ -147,6 +161,8 @@ def main() -> None:
         help="Extra args forwarded to run_libero_manager.py (e.g. task=... model.endpoint=...).",
     )
     args = parser.parse_args()
+    if args.max_tasks_per_category is not None and args.max_tasks_per_category <= 0:
+        parser.error("--max-tasks must be a positive integer")
     manager_args = _parse_extra_overrides(args.manager_args)
 
     batch_output_dir = Path(os.path.expanduser(os.path.expandvars(args.output_dir))).resolve()
@@ -170,6 +186,7 @@ def main() -> None:
         task_suite_names=task_suite_names,
         categories=categories,
         include_libero_mix=bool(args.include_libero_mix),
+        max_tasks_per_category=args.max_tasks_per_category,
     )
 
     if args.create_lists_only:
@@ -195,6 +212,7 @@ def main() -> None:
             manager_args=manager_args,
             cwd=cwd,
             create_only=False,
+            max_tasks_per_category=args.max_tasks_per_category,
         )
 
     if not args.skip_summarize:
