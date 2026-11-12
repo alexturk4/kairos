@@ -3,6 +3,23 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-11 - LIBERO-Plus launcher XPU device overrides
+
+- `benchmarks/libero_plus/run.sh`: add `WAM_XPU_IDS_OVERRIDE` (Level Zero
+  worker IDs) and `EVAL_XPU_IDS_OVERRIDE` (global Intel EGL rendering IDs).
+  Reuse existing worker/scheduler routing; XPU evaluation skips the CUDA
+  visibility check. Default to the XPU WAM config and system/physical EGL
+  only for the corresponding XPU override, preserving explicit settings.
+  XPU overrides take precedence over GPU overrides for the same role,
+  allowing command-line XPU selection with saved GPU settings in `.env`.
+- Document selection and the distinct Level Zero/EGL numbering in launcher
+  help and `benchmarks/libero_plus/env.example`. Existing GPU-only selection
+  and category defaults are unchanged.
+- Validation: Bash syntax and isolated routing checks pass for category
+  defaults, CUDA overrides/checks, repeated XPU workers, EGL selection,
+  explicit config/EGL settings, and XPU precedence over saved GPU overrides. No model or
+  hardware benchmark was run for this launcher change.
+
 ## 2026-11-09 - LIBERO-Plus on XPU: WAM service and evaluation setup (in progress)
 
 - `benchmarks/common/wam_service/server_multi_gpu.py`: workers also set

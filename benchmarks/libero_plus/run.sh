@@ -63,7 +63,11 @@ CATEGORY_SPECS=(
 export WAM_PRETRAINED_DIT="${WAM_PRETRAINED_DIT:-${KAIROS_MODEL_DIR}/Kairos-model/kairos-agi/kairos-4B-robot-LIBERO-plus/kairos-4B-robot-LIBERO-plus.safetensors}"
 export WAM_HOST="${WAM_HOST:-0.0.0.0}"
 export WAM_PORT="${WAM_PORT:-8005}"
-export WAM_CFG_PATH="${WAM_CFG_PATH:-${PROJECT_ROOT}/configs/libero_wam_infer_config.py}"
+if [[ -n "${WAM_XPU_IDS_OVERRIDE:-}" ]]; then
+  export WAM_CFG_PATH="${WAM_CFG_PATH:-${PROJECT_ROOT}/configs/libero_wam_infer_config_xpu.py}"
+else
+  export WAM_CFG_PATH="${WAM_CFG_PATH:-${PROJECT_ROOT}/configs/libero_wam_infer_config.py}"
+fi
 export QW_DROP_IMG_IN_VLM="${QW_DROP_IMG_IN_VLM:-1}"
 export TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS="${TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS:-ATEN,TRITON,CPP}"
 
@@ -97,6 +101,7 @@ Examples:
   bash run.sh run1 run7
   bash run.sh --max-tasks 5 run1 run7
   WAM_GPU_IDS_OVERRIDE=2,3 EVAL_GPU_IDS_OVERRIDE=2,3 bash run.sh run2
+  WAM_XPU_IDS_OVERRIDE=0,1 EVAL_XPU_IDS_OVERRIDE=2,3 bash run.sh run2
 
 GPU selection (physical CUDA IDs, not indices within CUDA_VISIBLE_DEVICES):
   WAM_GPU_IDS_OVERRIDE       Override WAM workers for every selected category.
@@ -106,6 +111,18 @@ GPU selection (physical CUDA IDs, not indices within CUDA_VISIBLE_DEVICES):
   EVAL_GPU_ID_MODE=as_is     Skip the CUDA visibility check on evaluation GPUs.
   MAX_TASKS_PER_GPU          Concurrent eval workers per GPU (default: 1).
   CUDA_VISIBLE_DEVICES alone does not override the per-category GPU settings.
+
+XPU selection:
+  WAM_XPU_IDS_OVERRIDE       Level Zero IDs for WAM workers (repeated IDs allowed).
+                            Defaults WAM_CFG_PATH to the XPU inference config.
+  EVAL_XPU_IDS_OVERRIDE      Global EGL device IDs for Intel evaluation rendering,
+                            not Level Zero IDs; EGL ordering may differ.
+                            Skips the CUDA check; defaults to system EGL and
+                            physical EGL device ID mode. Eval tensors use CPU
+                            when CUDA is unavailable.
+  XPU overrides take precedence over GPU overrides for the same role,
+  including GPU defaults loaded from .env.
+  Explicit WAM_CFG_PATH and LIBERO_EGL_* settings are preserved.
 EOF
 }
 
@@ -212,12 +229,14 @@ run_category() (
   IFS='|' read -r run_job category wam_gpu_ids eval_gpus <<<"${spec}"
 
   export RUN_JOB="${run_job}"
-  export WAM_GPU_IDS="${WAM_GPU_IDS_OVERRIDE:-${wam_gpu_ids}}"
+  export WAM_GPU_IDS="${WAM_XPU_IDS_OVERRIDE:-${WAM_GPU_IDS_OVERRIDE:-${wam_gpu_ids}}}"
   validate_checkpoint
-  eval_gpus="${EVAL_GPU_IDS_OVERRIDE:-${eval_gpus}}"
+  eval_gpus="${EVAL_XPU_IDS_OVERRIDE:-${EVAL_GPU_IDS_OVERRIDE:-${eval_gpus}}}"
   IFS=',' read -r -a eval_gpu_list <<<"${eval_gpus}"
   export NUM_GPUS="${#eval_gpu_list[@]}"
-  check_eval_gpus "${eval_gpus}" "${NUM_GPUS}"
+  if [[ -z "${EVAL_XPU_IDS_OVERRIDE:-}" ]]; then
+    check_eval_gpus "${eval_gpus}" "${NUM_GPUS}"
+  fi
 
   run_ts="${RUN_JOB}_$(date +%Y%m%d_%H%M%S)"
   workdir="${OUTPUT_ROOT}/${RUN_JOB}"
@@ -235,6 +254,7 @@ run_category() (
   echo "[${RUN_JOB}] server_python=${SERVER_PYTHON}"
   echo "[${RUN_JOB}] eval_python=${EVAL_PYTHON}"
   echo "[${RUN_JOB}] wam_gpus=${WAM_GPU_IDS} eval_gpu_ids=${eval_gpus} num_gpus=${NUM_GPUS} max_tasks_per_gpu=${MAX_TASKS_PER_GPU} endpoint=${MODEL_ENDPOINT}"
+  echo "[${RUN_JOB}] wam_xpu_ids=${WAM_XPU_IDS_OVERRIDE:-unset} eval_xpu_egl_ids=${EVAL_XPU_IDS_OVERRIDE:-unset}"
   echo "[${RUN_JOB}] inherited CUDA_VISIBLE_DEVICES=${ORIGINAL_CUDA_VISIBLE_DEVICES} NVIDIA_VISIBLE_DEVICES=${ORIGINAL_NVIDIA_VISIBLE_DEVICES}"
   echo "[${RUN_JOB}] checkpoint=${WAM_PRETRAINED_DIT}"
   echo "[${RUN_JOB}] output_root=${OUTPUT_ROOT}"
@@ -297,6 +317,11 @@ echo "[run_all] selected categories:"
 for spec in "${SELECTED_SPECS[@]}"; do
   print_spec "${spec}"
 done
+
+if [[ -n "${EVAL_XPU_IDS_OVERRIDE:-}" ]]; then
+  export LIBERO_EGL_VENDOR_MODE="${LIBERO_EGL_VENDOR_MODE:-system}"
+  export LIBERO_EGL_DEVICE_ID_MODE="${LIBERO_EGL_DEVICE_ID_MODE:-physical}"
+fi
 
 libero_configure_egl_backend
 
