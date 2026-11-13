@@ -132,6 +132,80 @@ ln -s /path/to/libEGL.so.1.1.0 /usr/lib/x86_64-linux-gnu/libEGL.so.1
 
 ## 运行
 
+### Standalone WAM Action Profiling
+
+Run from the repository root in the Kairos inference environment. This path uses
+one process and one device, with synthetic inputs and no server or simulator:
+
+```bash
+python benchmarks/libero_plus/run_wam_single_gpu.py \
+  --device cuda:0 --profile --warmup-iterations 2 --iterations 5 \
+  --num-inference-steps 10 --profile-output outputs/wam_profile.json
+```
+
+Use `--device xpu:0` for the same event-based timing on XPU. Profiling is opt-in;
+without `--profile`, the runner retains its original iteration/warm-up behavior.
+With profiling, `--iterations` counts measured calls after one initial
+`first-call-compilation` call and the requested warm-up calls. Model loading and
+synthetic-input preparation are recorded separately. Existing lazy compilation
+is left unchanged: the first call includes inference as well as compilation,
+and PyTorch compiler callbacks independently record compilation host wall time.
+Callback time is diagnostic, not an additional latency to add to that call.
+Calls with compiler activity after warm-up are marked `late-compilation` and
+excluded from the steady-state mean; increase warm-up calls if needed. Compiler
+callbacks cover PyTorch-reported activity, not every external-library/JIT cache.
+
+The console and optional JSON report include synchronized end-to-end wall time,
+end-to-end device time, named preprocessing units (including prompt, robot-state,
+and image encoders), video DiT conditioning/cache, action DiT, and scheduler
+timings. Repeated denoising stages include actual step count, total and mean
+cost, and individual step samples. JSON also includes stage minima and maxima.
+The actual count reflects scheduler settings, including `QW_NUM_INFERENCE_STEPS`
+if set. Action mode has no VAE output decoding stage.
+
+Device events are recorded on the current CUDA/XPU stream and resolved only
+after the inference-end synchronization; no synchronization is added between
+modules. CPU stage measurements are host wall times, including dispatch and
+existing waits, not isolated CPU execution time. Device-event intervals can
+include host-induced stream idle time and are not sums of kernel runtimes.
+Pipeline totals contain all stages; denoising-step totals contain DiT and
+scheduler work. Do not sum parent and child rows. Timing adds event-recording
+overhead but does not change model inputs, outputs, kernels, or compilation
+settings. This first pass profiles WAM `action`/`action_ar` only.
+
+#### Compilation comparisons
+
+Without `--compile`, repo defaults apply: `flex_attn` is compiled with
+`max-autotune` when Dynamo is enabled (CUDA), and the DiT modules disable
+Dynamo on non-CUDA devices. `--compile` makes the choice explicit:
+`none` (eager baseline), `all`, or a comma list of `flex_attn`,
+`text_encoder`, `vae_encoder`, `video_dit`, `action_dit`; only listed targets
+are compiled, with `--compile-mode` if given. On XPU, `--compile` sets
+`KAIROS_ENABLE_COMPILE_WITHOUT_CUDA=1` before the DiT modules are imported so
+Dynamo stays enabled. `flex_attn` only matters for configs using
+`attn_method='flex'`.
+
+The report records the environment (torch version, Dynamo state,
+`attn_method`, available attention libraries), the requested and effective
+targets, compile events per stage, compiled-variant counts per call, and a
+per-stage status (`compiled`, `requested-but-not-compiled`,
+`untargeted-compile`, `eager`). Eager `flex_attention` still emits Dynamo
+events from its internal eager-backend tracing; those appear as
+`untargeted-compile`.
+
+```bash
+R=benchmarks/libero_plus
+python $R/run_wam_single_gpu.py --profile --compile none --save-action outputs/ref.pt \
+  --profile-output outputs/eager.json
+python $R/run_wam_single_gpu.py --profile --compile text_encoder,action_dit \
+  --compile-mode max-autotune-no-cudagraphs --warmup-iterations 2 \
+  --reference-action outputs/ref.pt --profile-output outputs/compiled.json
+python $R/compare_wam_profiles.py outputs/eager.json outputs/compiled.json
+```
+
+Inductor's on-disk caches shorten later first calls; set
+`TORCHINDUCTOR_FORCE_DISABLE_CACHES=1` to measure cold compilation.
+
 ### 一键按 category 跑
 
 `run.sh` 会按 category 启动 WAM、等待 `/health` 就绪，然后运行评测。

@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import torch, warnings, glob, os, types
 import numpy as np
@@ -34,6 +35,10 @@ from kairos.modules.dits.mot import (
     mot_infer_joint_video_action_dit_once,
 )
 from kairos.modules.dits.mot_mask_utils import build_mot_attention_mask_info_dict_wrapper
+
+
+def _untimed(stage, step=None):
+    return contextlib.nullcontext()
 
 
 @KAIROS_PROCESSOR.register_module()
@@ -565,7 +570,9 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         switch_DiT_boundary,
         progress_bar_cmd,
         solver_action=None,
+        stage_timer=None,
     ):
+        timed = stage_timer or _untimed
         self.load_models_to_device(self.in_iteration_models)
         latents_action = inputs_shared['noise_action']
 
@@ -575,57 +582,60 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         # infer video-dit once || start
 
         # pre video dit
-        video_pre = mot_pre_video_dit(dit=self.dit.video_dit,
-                        first_frame_latents=first_frame_latents,
-                        latents=inputs_shared["latents"], 
-                        context=inputs_posi["context"], 
-                        context_mask=inputs_posi["context_mask"],
-                        fuse_vae_embedding_in_latents=inputs_shared["fuse_vae_embedding_in_latents"]
-                        )
+        with timed("dit.video.preprocess"):
+            video_pre = mot_pre_video_dit(dit=self.dit.video_dit,
+                            first_frame_latents=first_frame_latents,
+                            latents=inputs_shared["latents"], 
+                            context=inputs_posi["context"], 
+                            context_mask=inputs_posi["context_mask"],
+                            fuse_vae_embedding_in_latents=inputs_shared["fuse_vae_embedding_in_latents"]
+                            )
 
         video_seq_len = int(video_pre["x"].shape[1])
 
         assert video_seq_len == first_frame_latents.shape[2] * video_pre["tokens_per_frame"]
 
-        attention_mask_d = build_mot_attention_mask_info_dict_wrapper(
-            video_seq_len=video_seq_len,
-            action_seq_len=latents_action.shape[1],
-            video_tokens_per_frame=int(video_pre["tokens_per_frame"]),
-            num_history_frames=first_frame_latents.shape[2],
-            device=video_pre["x"].device,
-            mask_types=['video_action_mixed', 'video_only', 'action_only', 'action_with_video_cache'],
-            all_atten_history = self.dit.video_dit.all_atten_history,
-            atten_modes = self.dit.video_dit.atten_modes,
-            window_size=self.dit.video_dit.window_size,
-            dilated_length=self.dit.video_dit.dilated_length,
-            flex_block_size=self.dit.video_dit.flex_block_size,
-            attn_method=self.dit.video_dit.attn_method,
-            restrict_history_query_to_history=self.dit.video_dit.restrict_history_query_to_history,
-        )
+        with timed("attention_mask"):
+            attention_mask_d = build_mot_attention_mask_info_dict_wrapper(
+                video_seq_len=video_seq_len,
+                action_seq_len=latents_action.shape[1],
+                video_tokens_per_frame=int(video_pre["tokens_per_frame"]),
+                num_history_frames=first_frame_latents.shape[2],
+                device=video_pre["x"].device,
+                mask_types=['video_action_mixed', 'video_only', 'action_only', 'action_with_video_cache'],
+                all_atten_history = self.dit.video_dit.all_atten_history,
+                atten_modes = self.dit.video_dit.atten_modes,
+                window_size=self.dit.video_dit.window_size,
+                dilated_length=self.dit.video_dit.dilated_length,
+                flex_block_size=self.dit.video_dit.flex_block_size,
+                attn_method=self.dit.video_dit.attn_method,
+                restrict_history_query_to_history=self.dit.video_dit.restrict_history_query_to_history,
+            )
 
-        mot_kv_cache_out = mot_dit_blocks_forward(
-            dit_d={
-                "video": self.dit.video_dit,
-            },
-            attention_mask_d=attention_mask_d,
-            embed_d={
-                "video": video_pre['x'],
-            },
-            freqs_d={
-                "video": video_pre['freqs'],
-            },
-            context_d={
-                "video": {
-                    "context": video_pre['context'],
-                    "context_mask": video_pre['context_mask'],
+        with timed("dit.video.cache"):
+            mot_kv_cache_out = mot_dit_blocks_forward(
+                dit_d={
+                    "video": self.dit.video_dit,
                 },
-            },
-            t_mod_d={
-                "video": video_pre['t_mod'],
-            },
-            video_seq_len=video_seq_len,
-            return_kv_cache=True,
-        )
+                attention_mask_d=attention_mask_d,
+                embed_d={
+                    "video": video_pre['x'],
+                },
+                freqs_d={
+                    "video": video_pre['freqs'],
+                },
+                context_d={
+                    "video": {
+                        "context": video_pre['context'],
+                        "context_mask": video_pre['context_mask'],
+                    },
+                },
+                t_mod_d={
+                    "video": video_pre['t_mod'],
+                },
+                video_seq_len=video_seq_len,
+                return_kv_cache=True,
+            )
         video_kv_cache = mot_kv_cache_out['kv_cache']['video']
 
         # infer video-dit once || end
@@ -635,32 +645,34 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         models = {name: getattr(self, name) for name in self.in_iteration_models}
 
         for progress_id, timestep_action in enumerate(progress_bar_cmd(self.scheduler_action.timesteps)):
-            # Switch DiT if necessary
-            if timestep_action.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
-                self.load_models_to_device(self.in_iteration_models_2)
-                models["dit"] = self.dit2
-            # Timestep
-            timestep_action = timestep_action.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
+            with timed("denoising.step", step=progress_id):
+                # Switch DiT if necessary
+                if timestep_action.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
+                    self.load_models_to_device(self.in_iteration_models_2)
+                    models["dit"] = self.dit2
+                # Timestep
+                timestep_action = timestep_action.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
 
-            
-            pred_action_posi = mot_infer_pure_action_dit_once_with_video_cache(
-                action_dit=self.dit.action_dit,
-                latents_action=latents_action,
-                timestep_action=timestep_action,
-                context=inputs_posi['context'],
-                context_mask=inputs_posi['context_mask'],
-                attention_mask_d=attention_mask_d,
-                video_kv_cache=video_kv_cache,
-                video_seq_len=video_seq_len,
-            )
-            pred_action = pred_action_posi
-            latents_action = self._solver_step(
-                self.scheduler_action,
-                solver_action,
-                pred_action,
-                progress_id,
-                latents_action,
-            )
+                with timed("dit.action", step=progress_id):
+                    pred_action_posi = mot_infer_pure_action_dit_once_with_video_cache(
+                        action_dit=self.dit.action_dit,
+                        latents_action=latents_action,
+                        timestep_action=timestep_action,
+                        context=inputs_posi['context'],
+                        context_mask=inputs_posi['context_mask'],
+                        attention_mask_d=attention_mask_d,
+                        video_kv_cache=video_kv_cache,
+                        video_seq_len=video_seq_len,
+                    )
+                pred_action = pred_action_posi
+                with timed("scheduler.action", step=progress_id):
+                    latents_action = self._solver_step(
+                        self.scheduler_action,
+                        solver_action,
+                        pred_action,
+                        progress_id,
+                        latents_action,
+                    )
 
         return {
             "action": latents_action.detach(),
@@ -735,7 +747,11 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         parallel_mode=None,
         # progress_bar
         progress_bar_cmd=tqdm,
+        stage_timer=None,
     ):
+        if stage_timer is not None and wam_infer_mode not in ("action", "action_ar"):
+            raise ValueError("Stage timing currently supports WAM action inference only")
+        timed = stage_timer or _untimed
         env_steps = os.environ.get("QW_NUM_INFERENCE_STEPS", "").strip()
         if env_steps:
             try:
@@ -818,7 +834,8 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
             inputs_shared["robot_action_horizon"] = robot_action_horizon
 
         for unit in self.units:
-            inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+            with timed(type(unit).__name__):
+                inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
         inputs_shared["latents"].to(self.device)
 
         ar_mode_map = {
@@ -840,6 +857,7 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
                 switch_DiT_boundary,
                 progress_bar_cmd,
                 solver_action=solver_action,
+                stage_timer=stage_timer,
             )
         elif wam_infer_mode == "video":
             return self.infer_video(

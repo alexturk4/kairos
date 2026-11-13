@@ -48,6 +48,25 @@ def flex_attn_compiled(
 
     return flex_attention(query=query, key=key, value=value, block_mask=block_mask, score_mod=score_mod, scale=scale, enable_gqa=enable_gqa, return_lse=return_lse, kernel_options=kernel_options)
 
+
+_flex_attn = getattr(flex_attn_compiled, "_torchdynamo_orig_callable", flex_attn_compiled)
+
+
+def set_flex_attn_compile(compile_kwargs):
+    """Rebind `flex_attn_compiled`: None runs flex_attention eagerly, a dict is passed to torch.compile."""
+    global flex_attn_compiled
+    flex_attn_compiled = _flex_attn if compile_kwargs is None else torch.compile(_flex_attn, **compile_kwargs)
+    return flex_attn_compiled
+
+
+def compile_dit_blocks(dit, **compile_kwargs):
+    """Compile the per-block functions used by the MoT forward for every block of `dit`."""
+    get_qkv = torch.compile(real_dit_block_forward_get_qkv, **compile_kwargs)
+    cross_ffn = torch.compile(real_dit_block_forward_cross_ffn, **compile_kwargs)
+    for block in dit.blocks:
+        block._kairos_compiled_get_qkv = get_qkv
+        block._kairos_compiled_cross_ffn = cross_ffn
+
 def flash_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -219,7 +238,8 @@ def dit_block_forward_get_qkv(
             use_reentrant=False,
         )
     else:
-        return real_dit_block_forward_get_qkv(dit_block, tokens, freqs, t_mod)
+        fn = getattr(dit_block, "_kairos_compiled_get_qkv", real_dit_block_forward_get_qkv)
+        return fn(dit_block, tokens, freqs, t_mod)
 
 
 def real_dit_block_forward_get_qkv(
@@ -325,7 +345,8 @@ def dit_block_forward_cross_ffn(
             use_reentrant=False,
         )
     else:
-        return real_dit_block_forward_cross_ffn(
+        fn = getattr(dit_block, "_kairos_compiled_cross_ffn", real_dit_block_forward_cross_ffn)
+        return fn(
             dit_block,
             residual_x,
             gate_msa,

@@ -37,7 +37,7 @@ except ModuleNotFoundError:
     FLASH_ATTN_2_AVAILABLE = False
 
 IS_CUDA = torch.cuda.is_available()
-if not IS_CUDA:
+if not IS_CUDA and os.environ.get("KAIROS_ENABLE_COMPILE_WITHOUT_CUDA", "0") != "1":
     os.environ["TORCHDYNAMO_DISABLE"] = "1"
 
 from kairos.modules.utils import FLAGS_KAIROS_CUDA_SM
