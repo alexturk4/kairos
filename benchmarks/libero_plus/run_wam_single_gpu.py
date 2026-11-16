@@ -24,6 +24,19 @@ TARGET_STAGES = {
     "video_dit": ("dit.video.cache",),
     "action_dit": ("dit.action",),
 }
+PROMPT_TEMPLATE = "A video recorded from a robot's point of view executing the following instruction: {task}"
+# LIBERO-Plus BDDL instructions at roughly the min/p2/p25/p50/p75/max word-count percentiles (6-54 words).
+TASK_INSTRUCTIONS = (
+    "position the bowl atop the cupboard",
+    "Activate the cooking appliance for heating food",
+    "Could you arrange the black bowl from the ramekin onto the plate",
+    "Lift the darkcolored container located on the cooking appliance and set it on the dish",
+    "Grasp the darkcolored rounded container from the middle of the eating surface and set it upon the flat dish",
+    "place the porcelain container for hot beverages which predominantly features a white color on the ceramic "
+    "disc designated for eating that is situated to the left and position the container characterized by a "
+    "combination of yellow and white tones designed to hold beverages on the ceramic disc used for meals "
+    "positioned on the right",
+)
 
 
 def positive_int(value):
@@ -254,11 +267,15 @@ def main():
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--model-dir", type=Path, default=Path(os.environ.get("KAIROS_MODEL_DIR", REPO_ROOT / "models")))
     parser.add_argument("--checkpoint", type=Path, default=os.environ.get("WAM_PRETRAINED_DIT"))
-    parser.add_argument("--iterations", type=positive_int, default=3,
-                        help="Total calls normally; measured calls after first-call/warm-up when profiling")
+    parser.add_argument("--iterations", type=positive_int, default=None,
+                        help="Total calls normally; measured calls after first-call/warm-up when profiling "
+                             "(default: one per prompt)")
     parser.add_argument("--profile", action="store_true", help="Report WAM action pipeline/module latency")
-    parser.add_argument("--warmup-iterations", type=positive_int, default=1,
-                        help="Warm-up calls after the initial lazy-compilation call when profiling")
+    parser.add_argument("--warmup-iterations", type=positive_int, default=None,
+                        help="Warm-up calls after the initial lazy-compilation call when profiling "
+                             "(default: enough for every prompt to run once before steady state)")
+    parser.add_argument("--prompt-index", type=int, default=None, choices=range(len(TASK_INSTRUCTIONS)),
+                        help="Pin one of the built-in task instructions instead of rotating through all of them")
     parser.add_argument("--profile-output", type=Path, help="Optional JSON report (requires --profile)")
     parser.add_argument("--num-inference-steps", type=positive_int, default=10)
     parser.add_argument("--seed", type=int, default=50)
@@ -269,9 +286,16 @@ def main():
     parser.add_argument("--compile-mode", default=None,
                         choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
                         help="torch.compile mode for --compile targets (torch default if omitted)")
-    parser.add_argument("--save-action", type=Path, help="Save the last call's action tensor (.pt) as a reference")
-    parser.add_argument("--reference-action", type=Path, help="Compare every call's action against this saved tensor")
+    parser.add_argument("--save-action", type=Path,
+                        help="Save {instruction: last action tensor} (.pt) for every prompt used, as a reference")
+    parser.add_argument("--reference-action", type=Path,
+                        help="Compare every call's action against the same instruction's action in this saved file")
     args = parser.parse_args()
+    instructions = TASK_INSTRUCTIONS if args.prompt_index is None else (TASK_INSTRUCTIONS[args.prompt_index],)
+    if args.iterations is None:
+        args.iterations = len(instructions)
+    if args.warmup_iterations is None:
+        args.warmup_iterations = max(len(instructions) - 1, 1)
     if args.profile_output and not args.profile:
         parser.error("--profile-output requires --profile")
     if args.compile_mode and args.compile is None:
@@ -281,6 +305,8 @@ def main():
     if args.compile and os.environ.get("TORCHDYNAMO_DISABLE") == "1":
         parser.error("TORCHDYNAMO_DISABLE=1 is set in the environment; unset it to use --compile")
     reference = torch.load(args.reference_action, map_location="cpu") if args.reference_action else None
+    if reference is not None and not isinstance(reference, dict):
+        parser.error("--reference-action must be a {instruction: action} file saved by --save-action")
 
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "xpu:0"))
     if device.type not in ("cuda", "xpu"):
@@ -342,7 +368,6 @@ def main():
         "robot_action_horizon": 32,
         "wam_infer_mode": "action",
         "input_image": image,
-        "prompt": "A video recorded from a robot's point of view executing the following instruction: pick up the object",
         "negative_prompt": "",
         "seed": args.seed,
         "tiled": True,
@@ -356,6 +381,9 @@ def main():
 
     reports = []
     compilations = []
+    saved_actions = {}
+    print(f"Prompts: {'rotating ' + str(len(instructions)) if args.prompt_index is None else 'pinned #' + str(args.prompt_index)} "
+          f"instruction(s), word counts {[len(task.split()) for task in instructions]}", flush=True)
     if args.profile:
         phases = ["first-call-compilation"] + ["warmup"] * args.warmup_iterations + ["steady-state"] * args.iterations
         print("Profiling WAM action only; compilation is lazy and included in first-call latency. "
@@ -370,6 +398,9 @@ def main():
         compilations, lambda: timer.current() if timer else (None, None)) if args.profile else contextlib.nullcontext()
     with torch.inference_mode(), compile_recorder:
         for iteration, phase in enumerate(phases, start=1):
+            prompt_index = (iteration - 1) % len(instructions)
+            task = instructions[prompt_index]
+            inputs["prompt"] = PROMPT_TEMPLATE.format(task=task)
             timer = StageTimer(device) if args.profile else None
             compilations.clear()
             backend.synchronize(device)
@@ -380,22 +411,26 @@ def main():
             backend.synchronize(device)
             elapsed_ms = (time.perf_counter() - started) * 1000
             action = check_action(output)
+            saved_actions[task] = action.detach().float().cpu()
             error = None
             if reference is not None:
-                if reference.shape != action.shape:
-                    raise ValueError(f"Reference action shape {tuple(reference.shape)} != {tuple(action.shape)}")
-                error = action_error(action, reference)
+                if task not in reference:
+                    raise KeyError(f"Reference file has no action for instruction: {task!r}")
+                if reference[task].shape != action.shape:
+                    raise ValueError(f"Reference action shape {tuple(reference[task].shape)} != {tuple(action.shape)}")
+                error = action_error(action, reference[task])
             if timer and phase == "steady-state" and compilations:
                 phase = "late-compilation"
             peak_gib = backend.max_memory_allocated(device) / 1024 ** 3
-            print(f"Iteration {iteration}/{len(phases)} ({phase}): action shape {tuple(action.shape)}, all finite; "
+            print(f"Iteration {iteration}/{len(phases)} ({phase}; prompt #{prompt_index}, {len(task.split())} words): "
+                  f"action shape {tuple(action.shape)}, all finite; "
                   f"{elapsed_ms / 1000:.2f} s; peak allocated {peak_gib:.2f} GiB"
                   + ("" if error is None else
                      f"; vs reference max abs {error['max_abs']:.3e}, rel L2 {error['rel_l2']:.3e}"), flush=True)
             if timer:
                 report = timer.summarize()
                 report.update({
-                    "iteration": iteration, "phase": phase,
+                    "iteration": iteration, "phase": phase, "prompt": task,
                     "end_to_end_wall_ms": elapsed_ms,
                     "end_to_end_device_ms": report["stages"]["pipeline"]["device_ms"]["total"],
                     "compilation_count": len(compilations),
@@ -408,8 +443,8 @@ def main():
                 print_profile(report)
     if args.save_action:
         args.save_action.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(action.detach().float().cpu(), args.save_action)
-        print(f"Saved action: {args.save_action}", flush=True)
+        torch.save(saved_actions, args.save_action)
+        print(f"Saved actions for {len(saved_actions)} instruction(s): {args.save_action}", flush=True)
 
     if args.profile:
         steady = [report for report in reports if report["phase"] == "steady-state"]
@@ -426,7 +461,7 @@ def main():
             args.profile_output.parent.mkdir(parents=True, exist_ok=True)
             args.profile_output.write_text(json.dumps({
                 "device": str(device), "device_name": backend.get_device_name(device),
-                "config": str(config_path), "seed": args.seed,
+                "config": str(config_path), "seed": args.seed, "prompts": list(instructions),
                 "requested_num_inference_steps": args.num_inference_steps,
                 "environment": environment, "compile": compile_info, "stage_compile_status": stage_status,
                 "reference_action": None if args.reference_action is None else str(args.reference_action),
