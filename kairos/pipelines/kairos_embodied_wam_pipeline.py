@@ -64,6 +64,7 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         self.scheduler_action = FlowMatchScheduler(shift=self.action_shift, sigma_min=0.0, extra_one_step=True,
                                             exponential_shift=False, exponential_shift_mu=None)
         self.prompter =  None
+        self.text_encoder_device = None
         self.text_encoder: WanTextEncoder = None
         self.image_encoder: WanImageEncoder = None
         self.dit: WanModel = None
@@ -128,7 +129,10 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         text_encoder_config=None,
         vram_management_enabled = False,
         parallel_mode = None,
+        text_encoder_device = None,
     ):
+        if text_encoder_device is not None and vram_management_enabled:
+            raise ValueError("text_encoder_device cannot be combined with vram_management_enabled")
         # ***********************************************************
         # Initialize pipeline
         text_encoder_config = copy.deepcopy(text_encoder_config or {})
@@ -144,7 +148,9 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
         assert len(text_encoder_config) > 0, "text_encoder_config is empty"
         # Load models
         text_encoder_type = text_encoder_config.pop('type')
-        text_encoder_device = "cpu" if vram_management_enabled else device
+        pipe.text_encoder_device = text_encoder_device
+        if text_encoder_device is None:
+            text_encoder_device = "cpu" if vram_management_enabled else device
         if text_encoder_type == 'Qwen3_5_TextEncoder':
             from kairos.modules.text_encoders import Qwen3_5_TextEncoder
             text_encoder = Qwen3_5_TextEncoder(dtype=torch_dtype, device=text_encoder_device, **text_encoder_config)
@@ -998,7 +1004,11 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
         if positive is not None and not positive:
             input_image = None
         pipe.load_models_to_device(self.onload_model_names)
-        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=input_image, positive=positive, device=pipe.device)
+        encoder_device = pipe.text_encoder_device or pipe.device
+        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=input_image, positive=positive, device=encoder_device)
+        prompt_emb = prompt_emb.to(pipe.device)
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(pipe.device)
         """
         NOTE: now we move this part outside in train.py, in order to switch it with other conditions
         if self.p_uncond > 0:

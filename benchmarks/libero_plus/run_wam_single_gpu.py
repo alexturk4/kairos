@@ -193,6 +193,7 @@ def describe_environment(model):
     from kairos.modules.dits import kairos_dit_v2
     return {
         "torch": torch.__version__,
+        "text_encoder_device": None if model.text_encoder_device is None else str(model.text_encoder_device),
         "dynamo_disabled": dynamo_disabled(),
         "inductor_caches_disabled": os.environ.get("TORCHINDUCTOR_FORCE_DISABLE_CACHES") == "1",
         "attn_method": {name: getattr(getattr(model.dit, name, None), "attn_method", None)
@@ -264,6 +265,8 @@ def print_profile(report):
 def main():
     parser = argparse.ArgumentParser(description="Run single-device WAM inference on synthetic LIBERO inputs.")
     parser.add_argument("--device", default=None, help="CUDA or XPU device, e.g. cuda:0 or xpu:0 (auto-detected by default)")
+    parser.add_argument("--text-encoder-device", default=None,
+                        help="Host the text encoder on this device (e.g. xpu:3) and disable VRAM offloading")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--model-dir", type=Path, default=Path(os.environ.get("KAIROS_MODEL_DIR", REPO_ROOT / "models")))
     parser.add_argument("--checkpoint", type=Path, default=os.environ.get("WAM_PRETRAINED_DIT"))
@@ -311,6 +314,9 @@ def main():
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "xpu:0"))
     if device.type not in ("cuda", "xpu"):
         parser.error("--device must select a CUDA or XPU device")
+    text_encoder_device = torch.device(args.text_encoder_device) if args.text_encoder_device else None
+    if text_encoder_device is not None and (text_encoder_device.type != device.type or text_encoder_device == device):
+        parser.error("--text-encoder-device must be a different device of the same type as --device")
     if args.compile and not torch.cuda.is_available():
         # Must be set before kairos DiT modules are imported; otherwise they disable Dynamo without CUDA.
         os.environ["KAIROS_ENABLE_COMPILE_WITHOUT_CUDA"] = "1"
@@ -336,6 +342,11 @@ def main():
     config = Config.fromfile(str(config_path), lazy_import=False)
     if config.pipeline.get("use_cfg_parallel", False) or config.pipeline.get("parallel_mode"):
         parser.error("The single-device runner requires a non-distributed pipeline config")
+    if text_encoder_device is not None:
+        config.pipeline.pipeline_args.text_encoder_device = str(text_encoder_device)
+        config.pipeline.pipeline_args.vram_management_enabled = False
+        print(f"Text encoder device: {text_encoder_device} ({backend.get_device_name(text_encoder_device)}); "
+              "VRAM offloading disabled", flush=True)
     backend.synchronize(device)
     loading_started = time.perf_counter()
     model = build_model_pipeline(config.pipeline, device=str(device)).eval()
