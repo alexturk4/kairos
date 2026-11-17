@@ -15,6 +15,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from kairos.modules.utils.profiling import (
+    StageTimer, compile_targets_type, count_compiled_variants, dynamo_disabled, print_profile, record_compilations,
+    stage_compile_status,
+)
+
 COMPILE_TARGETS = ("flex_attn", "text_encoder", "vae_encoder", "video_dit", "action_dit")
 # Stages whose latency each compile target is expected to change.
 TARGET_STAGES = {
@@ -46,96 +51,6 @@ def positive_int(value):
     return number
 
 
-def compile_targets(value):
-    if value == "none":
-        return ()
-    if value == "all":
-        return COMPILE_TARGETS
-    targets = tuple(dict.fromkeys(t.strip() for t in value.split(",") if t.strip()))
-    unknown = [t for t in targets if t not in COMPILE_TARGETS]
-    if not targets or unknown:
-        raise argparse.ArgumentTypeError(
-            f"expected 'none', 'all' or a comma list of {', '.join(COMPILE_TARGETS)}; got {value!r}")
-    return targets
-
-
-class StageTimer:
-    """Records host wall time and current-stream device events per named stage."""
-
-    def __init__(self, device):
-        self.backend = torch.get_device_module(device)
-        self.device = device
-        self.records = []
-        self.active = []
-
-    def current(self):
-        return self.active[-1] if self.active else (None, None)
-
-    @contextlib.contextmanager
-    def __call__(self, stage, step=None):
-        stream = self.backend.current_stream(self.device)
-        start = self.backend.Event(enable_timing=True)
-        end = self.backend.Event(enable_timing=True)
-        start.record(stream)
-        self.active.append((stage, step))
-        cpu_started = time.perf_counter()
-        try:
-            yield
-        finally:
-            cpu_wall_ms = (time.perf_counter() - cpu_started) * 1000
-            end.record(stream)
-            self.active.pop()
-            self.records.append({"stage": stage, "step": step, "cpu_wall_ms": cpu_wall_ms,
-                                 "start": start, "end": end})
-
-    def summarize(self):
-        # Events must have completed: call only after synchronizing the device.
-        samples = [
-            {"stage": r["stage"], "step": r["step"], "cpu_wall_ms": r["cpu_wall_ms"],
-             "device_ms": r["start"].elapsed_time(r["end"])}
-            for r in self.records
-        ]
-        stages = {}
-        for sample in samples:
-            stages.setdefault(sample["stage"], []).append(sample)
-        summaries = {}
-        for name, values in stages.items():
-            summary = {"count": len(values)}
-            for metric in ("cpu_wall_ms", "device_ms"):
-                costs = [value[metric] for value in values]
-                summary[metric] = {
-                    "total": sum(costs), "mean": sum(costs) / len(costs),
-                    "min": min(costs), "max": max(costs),
-                }
-            summaries[name] = summary
-        return {"stages": summaries, "samples": samples,
-                "step_count": summaries.get("denoising.step", {}).get("count", 0)}
-
-
-@contextlib.contextmanager
-def record_compilations(samples, current_stage=lambda: (None, None)):
-    """Appends each torch.compile event (Dynamo/Inductor) with its host wall time and enclosing stage to `samples`."""
-    from torch._dynamo.callback import callback_handler
-    pending = []
-
-    def on_start(*callback_args):
-        trigger = getattr(callback_args[0], "callback_trigger", None) if callback_args else None
-        pending.append((time.perf_counter(), getattr(trigger, "name", "DYNAMO"), current_stage()))
-
-    def on_end(*callback_args):
-        started, trigger, (stage, step) = pending.pop()
-        samples.append({"trigger": trigger, "stage": stage, "step": step,
-                        "cpu_wall_ms": (time.perf_counter() - started) * 1000})
-
-    callback_handler.register_start_callback(on_start)
-    callback_handler.register_end_callback(on_end)
-    try:
-        yield
-    finally:
-        callback_handler.remove_start_callback(on_start)
-        callback_handler.remove_end_callback(on_end)
-
-
 def check_action(output):
     action = output["action"]
     if not isinstance(action, torch.Tensor) or action.shape != (1, 32, 7):
@@ -143,11 +58,6 @@ def check_action(output):
     if not torch.isfinite(action).all().item():
         raise ValueError("Action output contains non-finite values")
     return action
-
-
-def dynamo_disabled():
-    import torch._dynamo
-    return os.environ.get("TORCHDYNAMO_DISABLE") == "1" or bool(torch._dynamo.config.disable)
 
 
 def apply_compile(model, targets, mode):
@@ -182,13 +92,6 @@ def effective_compile_targets(requested):
     return ["flex_attn"] if mot.flex_attn_compiled is not mot._flex_attn else []
 
 
-def count_compiled_variants(codes):
-    get_entries = getattr(torch._C._dynamo.eval_frame, "_debug_get_cache_entry_list", None)
-    if get_entries is None:
-        return None
-    return {name: len(get_entries(code)) for name, code in codes.items()}
-
-
 def describe_environment(model):
     from kairos.modules.dits import kairos_dit_v2
     return {
@@ -206,60 +109,11 @@ def describe_environment(model):
     }
 
 
-def stage_compile_status(targets, reports):
-    """Per affected stage: targets expected to change it, observed compile events over the run, and a status label."""
-    events = {}
-    for report in reports:
-        for sample in report["compilation_samples"]:
-            events[sample["stage"]] = events.get(sample["stage"], 0) + 1
-    stages = {stage: [] for stage in events}
-    for target in targets:
-        for stage in TARGET_STAGES[target]:
-            stages.setdefault(stage, []).append(target)
-    status = {}
-    for stage, stage_targets in stages.items():
-        count = events.get(stage, 0)
-        if stage_targets:
-            label = "compiled" if count else "requested-but-not-compiled"
-        else:
-            # e.g. eager flex_attention traces its HOP through Dynamo with the eager backend.
-            label = "untargeted-compile" if count else "eager"
-        status[str(stage)] = {"targets": stage_targets, "compile_events": count, "status": label}
-    return status
-
-
 def action_error(action, reference):
     action, reference = action.detach().float().cpu(), reference.float()
     diff = (action - reference).abs()
     return {"max_abs": diff.max().item(), "mean_abs": diff.mean().item(),
             "rel_l2": (diff.norm() / reference.norm().clamp_min(1e-12)).item()}
-
-
-def print_profile(report):
-    print(f"  End-to-end: wall {report['end_to_end_wall_ms']:.3f} ms; "
-          f"device {report['end_to_end_device_ms']:.3f} ms; "
-          f"compiler callbacks {report['compilation_count']} "
-          f"({report['compilation_wall_ms']:.3f} ms host wall)", flush=True)
-    print("  Stage                                    Count  CPU wall total/mean ms  Device total/mean ms", flush=True)
-    for name, costs in report["stages"].items():
-        cpu, device = costs["cpu_wall_ms"], costs["device_ms"]
-        print(f"  {name:40s} {costs['count']:5d}  "
-              f"{cpu['total']:10.3f}/{cpu['mean']:9.3f}  "
-              f"{device['total']:10.3f}/{device['mean']:9.3f}", flush=True)
-    for sample in report["samples"]:
-        if sample["stage"] == "denoising.step":
-            print(f"  Denoising step {sample['step'] + 1}/{report['step_count']}: "
-                  f"CPU wall {sample['cpu_wall_ms']:.3f} ms; device {sample['device_ms']:.3f} ms", flush=True)
-    if report["compilation_samples"]:
-        by_stage = {}
-        for sample in report["compilation_samples"]:
-            key = sample["stage"] if sample["step"] is None else f"{sample['stage']}[step {sample['step']}]"
-            by_stage.setdefault(key, []).append(sample["trigger"])
-        print("  Compile events by stage: " + "; ".join(
-            f"{stage}: {', '.join(triggers)}" for stage, triggers in by_stage.items()), flush=True)
-    if report.get("compiled_variants") is not None:
-        print("  Compiled variants: " + ", ".join(
-            f"{name}={count}" for name, count in report["compiled_variants"].items()), flush=True)
 
 
 def main():
@@ -282,7 +136,7 @@ def main():
     parser.add_argument("--profile-output", type=Path, help="Optional JSON report (requires --profile)")
     parser.add_argument("--num-inference-steps", type=positive_int, default=10)
     parser.add_argument("--seed", type=int, default=50)
-    parser.add_argument("--compile", type=compile_targets, default=None, metavar="TARGETS",
+    parser.add_argument("--compile", type=compile_targets_type(COMPILE_TARGETS), default=None, metavar="TARGETS",
                         help="'none', 'all' or comma list of " + ",".join(COMPILE_TARGETS) +
                              ". Omit to keep repo defaults (flex_attn compiled with max-autotune when Dynamo is enabled). "
                              "When given, flex_attn is compiled only if listed.")
@@ -464,7 +318,7 @@ def main():
             "end_to_end_wall_mean_ms": sum(report["end_to_end_wall_ms"] for report in steady) / len(steady) if steady else None,
             "end_to_end_device_mean_ms": sum(report["end_to_end_device_ms"] for report in steady) / len(steady) if steady else None,
         }
-        stage_status = stage_compile_status(targets, reports)
+        stage_status = stage_compile_status(targets, TARGET_STAGES, reports)
         print("Stage compile status: " + ("; ".join(
             f"{stage}: {s['status']} ({s['compile_events']} events; targets {s['targets'] or '-'})"
             for stage, s in stage_status.items()) or "no compile targets or events"), flush=True)

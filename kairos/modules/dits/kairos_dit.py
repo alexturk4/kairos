@@ -1,4 +1,5 @@
 import os
+import types
 import warnings
 import torch
 import torch.nn as nn
@@ -862,6 +863,16 @@ class DiTBlock(nn.Module):
         del shift, scale, gate
 
         return x
+
+
+dit_block_forward = getattr(DiTBlock.forward, "_torchdynamo_orig_callable", DiTBlock.forward)
+
+
+def set_dit_blocks_compile(dit, compile_kwargs):
+    """Rebind every block's forward: None runs eagerly, a dict is passed to torch.compile."""
+    forward = dit_block_forward if compile_kwargs is None else torch.compile(dit_block_forward, **compile_kwargs)
+    for block in dit.blocks:
+        block.forward = types.MethodType(forward, block)
 
 
 class MLP(torch.nn.Module):

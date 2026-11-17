@@ -1,3 +1,4 @@
+import contextlib
 import torch, warnings, glob, os, types
 import numpy as np
 from PIL import Image
@@ -40,6 +41,11 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 )
 
 import torch.nn.functional as F
+
+
+def _untimed(stage, step=None):
+    return contextlib.nullcontext()
+
 
 @KAIROS_PROCESSOR.register_module()
 class KairosEmbodiedPipeline_DMD(BasePipeline):
@@ -233,7 +239,9 @@ class KairosEmbodiedPipeline_DMD(BasePipeline):
         # progress_bar
         progress_bar_cmd=tqdm,
         parallel_mode: Optional[str] = None,
+        stage_timer=None,
     ):
+        timed = stage_timer or _untimed
         if seed != None:
             np.random.seed(seed)
             torch.manual_seed(seed)
@@ -292,57 +300,64 @@ class KairosEmbodiedPipeline_DMD(BasePipeline):
             "input_audio": input_audio, "audio_sample_rate": audio_sample_rate, "s2v_pose_video": s2v_pose_video, "audio_embeds": audio_embeds, "s2v_pose_latents": s2v_pose_latents, "motion_video": motion_video,
         }
         for unit in self.units:
-            inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+            with timed(type(unit).__name__):
+                inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
         inputs_shared["latents"] = inputs_shared["noise"]        
         if 'first_frame_latents' in inputs_shared:
             inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
 
         # Denoise
-        self.load_models_to_device(self.in_iteration_models)
+        with timed("load_models.dit"):
+            self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
 
 
         for progress_id, timestep in enumerate(progress_bar_cmd(self.scheduler.timesteps)):
-            # Switch DiT if necessary
-            if timestep.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
-                self.load_models_to_device(self.in_iteration_models_2)
-                models["dit"] = self.dit2
-                
-            # Timestep
-            timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
-            
-            # Inference
-            if len(self.scheduler.timesteps) - progress_id<2:
-                velocity_pred = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)           
-                sigma = self.scheduler.sigmas[progress_id].to(dtype=self.torch_dtype, device=self.device)
-                x0 = inputs_shared["latents"] - velocity_pred * sigma
-                # in euler solver last step, xo=xt
-                inputs_shared["latents"] = x0
+            with timed("denoising.step", step=progress_id):
+                # Switch DiT if necessary
+                if timestep.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
+                    self.load_models_to_device(self.in_iteration_models_2)
+                    models["dit"] = self.dit2
 
-            else:
-                velocity_pred = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
-                sigma = self.scheduler.sigmas[progress_id].to(dtype=self.torch_dtype, device=self.device)
-                x0 = inputs_shared["latents"] - velocity_pred * sigma
-                next_timestep = self.scheduler.timesteps[progress_id+1].to(dtype=self.torch_dtype, device=self.device)
-                noise = self.generate_noise(inputs_shared["latents"].shape, seed=seed, rand_device=rand_device)
-                inputs_shared["latents"] = self.scheduler.add_noise(x0, noise, next_timestep)
-            
-                if "first_frame_latents" in inputs_shared:
-                    inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
+                # Timestep
+                timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
+
+                # Inference
+                with timed("dit", step=progress_id):
+                    velocity_pred = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
+                with timed("scheduler", step=progress_id):
+                    sigma = self.scheduler.sigmas[progress_id].to(dtype=self.torch_dtype, device=self.device)
+                    x0 = inputs_shared["latents"] - velocity_pred * sigma
+                    if len(self.scheduler.timesteps) - progress_id<2:
+                        # in euler solver last step, xo=xt
+                        inputs_shared["latents"] = x0
+                    else:
+                        next_timestep = self.scheduler.timesteps[progress_id+1].to(dtype=self.torch_dtype, device=self.device)
+                        noise = self.generate_noise(inputs_shared["latents"].shape, seed=seed, rand_device=rand_device)
+                        inputs_shared["latents"] = self.scheduler.add_noise(x0, noise, next_timestep)
+
+                        if "first_frame_latents" in inputs_shared:
+                            inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
 
         # VACE (TODO: remove it)
         if vace_reference_image is not None:
             inputs_shared["latents"] = inputs_shared["latents"][:, :, 1:]
         # post-denoising, pre-decoding processing logic
         for unit in self.post_units:
-            inputs_shared, _, _ = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+            with timed(type(unit).__name__):
+                inputs_shared, _, _ = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
         # Decode
-        gc.collect()
-        torch.get_device_module(self.device).empty_cache()
-        self.load_models_to_device(['vae'])
-        video = self.vae.decode(inputs_shared["latents"], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
-        video = self.vae_output_to_video(video)
-        self.load_models_to_device([])
+        with timed("memory.cleanup"):
+            gc.collect()
+            torch.get_device_module(self.device).empty_cache()
+        with timed("load_models.vae"):
+            self.load_models_to_device(['vae'])
+        with timed("vae.decode"):
+            video = self.vae.decode(inputs_shared["latents"], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+        with timed("vae.output_to_video"):
+            video = self.vae_output_to_video(video)
+        with timed("load_models.offload"):
+            self.load_models_to_device([])
 
         return video
 

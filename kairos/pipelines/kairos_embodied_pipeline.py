@@ -1,3 +1,4 @@
+import contextlib
 import torch, warnings, glob, os, types
 import numpy as np
 from PIL import Image
@@ -22,6 +23,11 @@ import torch.distributed as dist
 from kairos.modules.utils import parallel_state
 from kairos.modules.vaes.parallel_vae_wrapper import ParallelVAEWrapper
 from kairos.modules.utils.tp_utils import _gather_input_sp, _distribute_input_sp
+
+
+def _untimed(stage, step=None):
+    return contextlib.nullcontext()
+
 
 @KAIROS_PROCESSOR.register_module()
 class KairosEmbodiedPipeline(BasePipeline):
@@ -194,7 +200,9 @@ class KairosEmbodiedPipeline(BasePipeline):
         # progress_bar
         progress_bar_cmd=tqdm,
         parallel_mode: Optional[str] = None,
+        stage_timer=None,
     ):
+        timed = stage_timer or _untimed
         # Scheduler
         # 1) Compute latent temporal length.
         latent_T = (num_frames - 1) // self.time_division_factor + 1
@@ -259,7 +267,8 @@ class KairosEmbodiedPipeline(BasePipeline):
             "input_audio": input_audio, "audio_sample_rate": audio_sample_rate, "s2v_pose_video": s2v_pose_video, "audio_embeds": audio_embeds, "s2v_pose_latents": s2v_pose_latents, "motion_video": motion_video,
         }
         for unit in self.units:
-            inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+            with timed(type(unit).__name__):
+                inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
         inputs_shared["latents"].to(self.device)
 
         cfg_parallel = (
@@ -273,84 +282,94 @@ class KairosEmbodiedPipeline(BasePipeline):
         inputs_shared["latents"].to(self.device)
 
         # Denoise
-        self.load_models_to_device(self.in_iteration_models)
+        with timed("load_models.dit"):
+            self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
         times = 0
         for progress_id, timestep in enumerate(progress_bar_cmd(self.scheduler.timesteps)):
-            # Switch DiT if necessary
-            if timestep.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
-                self.load_models_to_device(self.in_iteration_models_2)
-                models["dit"] = self.dit2
+            with timed("denoising.step", step=progress_id):
+                # Switch DiT if necessary
+                if timestep.item() < switch_DiT_boundary * self.scheduler.num_train_timesteps and self.dit2 is not None and not models["dit"] is self.dit2:
+                    self.load_models_to_device(self.in_iteration_models_2)
+                    models["dit"] = self.dit2
 
-            # Timestep
-            timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
+                # Timestep
+                timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
 
-            if cfg_parallel:
-                # CFG-parallel execution:
-                # - Each cfg_group contains exactly two ranks for the same tp_rank: (positive, negative).
-                # - parallel_state.cfg_rank encodes the role within cfg_group: 0 -> positive, 1 -> negative.
-                role = parallel_state.get_cfg_parallel_rank()
-                in_kwargs = inputs_posi if role == 0 else inputs_nega
+                if cfg_parallel:
+                    # CFG-parallel execution:
+                    # - Each cfg_group contains exactly two ranks for the same tp_rank: (positive, negative).
+                    # - parallel_state.cfg_rank encodes the role within cfg_group: 0 -> positive, 1 -> negative.
+                    role = parallel_state.get_cfg_parallel_rank()
+                    in_kwargs = inputs_posi if role == 0 else inputs_nega
 
-                # Keep conditioning consistent across branches:
-                # Some codepaths should NOT apply first-frame conditioning for the negative branch.
-                first_frame_latents = None
-                if role == 1 and "first_frame_latents" in inputs_shared:
-                    first_frame_latents = inputs_shared.pop("first_frame_latents")
+                    # Keep conditioning consistent across branches:
+                    # Some codepaths should NOT apply first-frame conditioning for the negative branch.
+                    first_frame_latents = None
+                    if role == 1 and "first_frame_latents" in inputs_shared:
+                        first_frame_latents = inputs_shared.pop("first_frame_latents")
 
-                # Run the model on the local branch (positive or negative).
-                noise_pred_local = self.model_fn(
-                    **models,
-                    **inputs_shared,
-                    **in_kwargs,
-                    timestep=timestep,
-                )
+                    # Run the model on the local branch (positive or negative).
+                    noise_pred_local = self.model_fn(
+                        **models,
+                        **inputs_shared,
+                        **in_kwargs,
+                        timestep=timestep,
+                    )
 
-                if first_frame_latents is not None:
-                    inputs_shared["first_frame_latents"] = first_frame_latents
+                    if first_frame_latents is not None:
+                        inputs_shared["first_frame_latents"] = first_frame_latents
 
-                # Exchange local predictions within cfg_group to form the final CFG prediction.
-                # The cfg_group rank ordering is expected to be [positive, negative].
-                gathered = [torch.empty_like(noise_pred_local) for _ in range(2)]
-                dist.all_gather(gathered, noise_pred_local, group=parallel_state.get_cfg_parallel_group())
+                    # Exchange local predictions within cfg_group to form the final CFG prediction.
+                    # The cfg_group rank ordering is expected to be [positive, negative].
+                    gathered = [torch.empty_like(noise_pred_local) for _ in range(2)]
+                    dist.all_gather(gathered, noise_pred_local, group=parallel_state.get_cfg_parallel_group())
 
-                noise_pred_posi, noise_pred_nega = gathered[0], gathered[1]
-                noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
-
-            else:
-                # Standard (non-CFG-parallel) execution.
-                noise_pred_posi = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
-                if cfg_scale != 1.0:
-                    if cfg_merge:
-                        noise_pred_posi, noise_pred_nega = noise_pred_posi.chunk(2, dim=0)
-                    else:
-                        if 'first_frame_latents' in inputs_shared:
-                            first_frame_latents = inputs_shared.pop('first_frame_latents')
-                        else:
-                            first_frame_latents = None
-                        noise_pred_nega = self.model_fn(**models, **inputs_shared, **inputs_nega, timestep=timestep)
-                        if first_frame_latents is not None:
-                            inputs_shared['first_frame_latents'] = first_frame_latents
+                    noise_pred_posi, noise_pred_nega = gathered[0], gathered[1]
                     noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
-                else:
-                    noise_pred = noise_pred_posi
 
-            # Scheduler
-            inputs_shared["latents"] = self.scheduler.step(noise_pred, self.scheduler.timesteps[progress_id], inputs_shared["latents"])
-            if "first_frame_latents" in inputs_shared:
-                inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
+                else:
+                    # Standard (non-CFG-parallel) execution.
+                    with timed("dit.positive", step=progress_id):
+                        noise_pred_posi = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
+                    if cfg_scale != 1.0:
+                        if cfg_merge:
+                            noise_pred_posi, noise_pred_nega = noise_pred_posi.chunk(2, dim=0)
+                        else:
+                            if 'first_frame_latents' in inputs_shared:
+                                first_frame_latents = inputs_shared.pop('first_frame_latents')
+                            else:
+                                first_frame_latents = None
+                            with timed("dit.negative", step=progress_id):
+                                noise_pred_nega = self.model_fn(**models, **inputs_shared, **inputs_nega, timestep=timestep)
+                            if first_frame_latents is not None:
+                                inputs_shared['first_frame_latents'] = first_frame_latents
+                        noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
+                    else:
+                        noise_pred = noise_pred_posi
+
+                # Scheduler
+                with timed("scheduler", step=progress_id):
+                    inputs_shared["latents"] = self.scheduler.step(noise_pred, self.scheduler.timesteps[progress_id], inputs_shared["latents"])
+                    if "first_frame_latents" in inputs_shared:
+                        inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
 
         # VACE (TODO: remove it)
         if vace_reference_image is not None:
             inputs_shared["latents"] = inputs_shared["latents"][:, :, 1:]
         # post-denoising, pre-decoding processing logic
         for unit in self.post_units:
-            inputs_shared, _, _ = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+            with timed(type(unit).__name__):
+                inputs_shared, _, _ = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
         # Decode
-        self.load_models_to_device(['vae'])
-        video = self.vae.decode(inputs_shared["latents"], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
-        video = self.vae_output_to_video(video)
-        self.load_models_to_device([])
+        with timed("load_models.vae"):
+            self.load_models_to_device(['vae'])
+        with timed("vae.decode"):
+            video = self.vae.decode(inputs_shared["latents"], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+        with timed("vae.output_to_video"):
+            video = self.vae_output_to_video(video)
+        with timed("load_models.offload"):
+            self.load_models_to_device([])
 
         return video
 
