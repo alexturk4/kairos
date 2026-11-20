@@ -13,8 +13,12 @@ is needed, the affected files, and what was validated.
 - Validation on xpu:2 (`run_wam_single_gpu.py`, 10 steps): actions bit-identical
   to `wam_actions_after.pt` for prompts 0-1; prompts 2-5 within run-to-run
   nondeterminism (prompt 2 was exact in warmup, rel L2 5.3e-2 in steady state).
-  `PromptEmbedder` 4.60 s -> 4.42 s; steady-state mean 10.98 s (10.96 s before,
-  within noise). Artifacts: `output/reports/cfg_fix/wam_cfg1.*`.
+  `PromptEmbedder` 4578 -> 4502 ms (steady-state mean, within noise);
+  steady-state mean 10.98 s (10.96 s before, within noise). With
+  `--compile action_dit`: `dit.action` 270.8 -> 231.0 ms (1.17x), pipeline
+  10.93 s (unchanged; ~97% of each call is model on/offload), first call
+  19.9 s (2.0 s compile), actions within run-to-run nondeterminism (rel L2
+  <= 3.9e-2). Artifacts: `output/reports/cfg_fix/wam_cfg1*`.
 
 ## 2026-11-20 - Keep the text encoder on device across CFG prompt passes
 
