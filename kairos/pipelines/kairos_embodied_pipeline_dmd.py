@@ -483,7 +483,7 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
             input_params={"input_image": "input_image"},
             input_params_posi={"prompt": "prompt", "positive": "positive", "drop_visual_token_in_vlm_probs": "drop_visual_token_in_vlm_probs"},
             input_params_nega={"prompt": "negative_prompt", "positive": "positive", "drop_visual_token_in_vlm_probs": "drop_visual_token_in_vlm_probs"},
-            onload_model_names=("text_encoder",)
+            onload_model_names=("prompter",)
         )
 
     def process(self, pipe, prompt, positive, input_image=None, drop_visual_token_in_vlm_probs=False) -> dict:

@@ -3,6 +3,22 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-20 - Keep the text encoder on device across CFG prompt passes
+
+- `WanVideoUnit_PromptEmbedder` in `kairos_embodied_wam_pipeline.py`,
+  `kairos_embodied_pipeline_dmd.py` and `kairos_embodied_pipeline.py`: onload
+  `"prompter"` instead of `"text_encoder"`. The Qwen encoder is the pipeline
+  child `prompter` (`text_encoder` is `None`), so with VRAM management enabled
+  every prompt pass offloaded Qwen and `encode_prompt` reloaded it; the CFG
+  negative pass bounced it XPU->CPU->XPU. No effect when VRAM management is off.
+- Validation on xpu:2, steady state: WAM (`run_wam_single_gpu.py`, 6 prompts,
+  10 steps) 17.57 s -> 10.96 s; video DMD (`inference_standalone.py`,
+  t2v 480P smoke) 27.15 s -> 20.77 s. All savings are in `PromptEmbedder`
+  (~6.5 s). Video output byte-identical; WAM actions bit-identical for
+  prompts 0-1, and prompts 2-5 differ within the existing run-to-run
+  nondeterminism of the fixed code (rel L2 up to 3.6e-2 against itself).
+  Peak memory unchanged (15.67 / 15.85 GiB). Artifacts: `output/reports/cfg_fix/`.
+
 ## 2026-11-11 - LIBERO-Plus launcher XPU device overrides
 
 - `benchmarks/libero_plus/run.sh`: add `WAM_XPU_IDS_OVERRIDE` (Level Zero
