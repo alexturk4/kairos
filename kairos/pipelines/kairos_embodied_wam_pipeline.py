@@ -803,6 +803,10 @@ class KairosEmbodiedWAMPipeline(BasePipeline):
 
         batch_size = len(prompt) if isinstance(prompt, (list, tuple)) else 1 
 
+        if wam_infer_mode in ("action", "action_ar"):
+            # infer_action conditions only on the positive context; skip negative-side encoding.
+            cfg_scale = 1.0
+
         # Inputs
         inputs_posi = {
             "prompt": prompt,

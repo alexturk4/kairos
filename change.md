@@ -3,6 +3,19 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-20 - Skip negative-prompt encoding in WAM action mode
+
+- `KairosEmbodiedWAMPipeline.__call__`: force `cfg_scale=1.0` for
+  `wam_infer_mode` `action`/`action_ar`. `infer_action` uses only the positive
+  context, so `cfg_scale` there only decided whether the negative Qwen prompt
+  and proprio passes ran. Callers (service adapter, RoboTwin policy,
+  `run_wam_single_gpu.py`) still pass 8.0 and need no change.
+- Validation on xpu:2 (`run_wam_single_gpu.py`, 10 steps): actions bit-identical
+  to `wam_actions_after.pt` for prompts 0-1; prompts 2-5 within run-to-run
+  nondeterminism (prompt 2 was exact in warmup, rel L2 5.3e-2 in steady state).
+  `PromptEmbedder` 4.60 s -> 4.42 s; steady-state mean 10.98 s (10.96 s before,
+  within noise). Artifacts: `output/reports/cfg_fix/wam_cfg1.*`.
+
 ## 2026-11-20 - Keep the text encoder on device across CFG prompt passes
 
 - `WanVideoUnit_PromptEmbedder` in `kairos_embodied_wam_pipeline.py`,
