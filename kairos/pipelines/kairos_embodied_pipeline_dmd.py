@@ -63,6 +63,7 @@ class KairosEmbodiedPipeline_DMD(BasePipeline):
         self.scheduler = DMDFlowMatchScheduler(shift=5, sigma_min=0.0, extra_one_step=True,
                                              exponential_shift=False, exponential_shift_mu=1.609)
         self.prompter = None
+        self.text_encoder_device = None
         self.text_encoder = None
         self.image_encoder = None
         self.audio_encoder = None
@@ -117,9 +118,11 @@ class KairosEmbodiedPipeline_DMD(BasePipeline):
         selected_sampling_time=[],
         vram_management_enabled = False,
         parallel_mode = None,
-        use_unified_sequence_parallel=False
+        use_unified_sequence_parallel=False,
+        text_encoder_device = None,
     ):
-        
+        if text_encoder_device is not None and vram_management_enabled:
+            raise ValueError("text_encoder_device cannot be combined with vram_management_enabled")
         # Initialize pipeline
         pipe = KairosEmbodiedPipeline_DMD(device=device, torch_dtype=torch_dtype, vram_management_enabled=vram_management_enabled, use_unified_sequence_parallel=use_unified_sequence_parallel)
         pipe.selected_sampling_time = selected_sampling_time
@@ -127,8 +130,12 @@ class KairosEmbodiedPipeline_DMD(BasePipeline):
         # ***********************************************************
         # load text_encoder
         print(f'loading text_encoder from {text_encoder_path} ...')
-        # With offload, keep the encoder on CPU until first use; it moves itself to `device` when encoding.
-        text_encoder_device = "cpu" if vram_management_enabled else device
+        if text_encoder_device is not None:
+            text_encoder_device = torch.device(text_encoder_device)
+            pipe.text_encoder_device = text_encoder_device
+        else:
+            # With offload, keep the encoder on CPU until first use; it moves itself to `device` when encoding.
+            text_encoder_device = "cpu" if vram_management_enabled else device
         text_encoder = QwenVLTextEncoder(dtype=torch_dtype, device=text_encoder_device, from_pretrained=text_encoder_path)
         torch.get_device_module(device).empty_cache()
         pipe.prompter = text_encoder
@@ -488,7 +495,11 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
 
         pipe.load_models_to_device(self.onload_model_names)
         # print(f'DBG PROMPTER: {self.__class__.__name__} positive: {positive} prompt: {prompt} input_image: {input_image}')
-        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=input_image, positive=positive, device=pipe.device)
+        encoder_device = pipe.text_encoder_device or pipe.device
+        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=input_image, positive=positive, device=encoder_device)
+        prompt_emb = prompt_emb.to(pipe.device)
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(pipe.device)
         """
         NOTE: now we move this part outside in train.py, in order to switch it with other conditions
         if self.p_uncond > 0:

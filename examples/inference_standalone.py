@@ -80,6 +80,7 @@ def describe_environment(pipe):
         "dynamo_disabled": dynamo_disabled(),
         "inductor_caches_disabled": os.environ.get("TORCHINDUCTOR_FORCE_DISABLE_CACHES") == "1",
         "vram_management_enabled": pipe.vram_management_enabled,
+        "text_encoder_device": None if getattr(pipe, "text_encoder_device", None) is None else str(pipe.text_encoder_device),
         "attention_libraries": {
             "flash_attn_2": kairos_dit.FLASH_ATTN_2_AVAILABLE,
             "flash_attn_3": kairos_dit.FLASH_ATTN_3_AVAILABLE,
@@ -94,6 +95,8 @@ def main():
     parser.add_argument("--config_file", default="kairos/configs/kairos_4b_config_DMD.py")
     parser.add_argument("--device", default=f"{FLAGS_KAIROS_DEVICE_TYPE}:0")
     parser.add_argument("--vae-path", help="Override the VAE checkpoint path in the config")
+    parser.add_argument("--text-encoder-device",
+                        help="Place the text encoder on another device of the same type (disables VRAM offloading)")
     parser.add_argument("--warmup", type=positive_int, default=1)
     parser.add_argument("--iterations", type=positive_int, default=3)
     parser.add_argument("--save-output", action="store_true", help="Save the last output using the input's output_dir")
@@ -124,6 +127,9 @@ def main():
         parser.error("--device must select a CUDA or XPU device")
     if device.type != FLAGS_KAIROS_DEVICE_TYPE:
         parser.error(f"device type must match the detected backend: {FLAGS_KAIROS_DEVICE_TYPE}")
+    text_encoder_device = torch.device(args.text_encoder_device) if args.text_encoder_device else None
+    if text_encoder_device is not None and (text_encoder_device.type != device.type or text_encoder_device == device):
+        parser.error("--text-encoder-device must be a different device of the same type as --device")
     backend = torch.get_device_module(device)
     if not backend.is_available():
         raise RuntimeError(f"Requested accelerator is unavailable: {device}")
@@ -132,6 +138,11 @@ def main():
     config = Config.fromfile(args.config_file, lazy_import=False)
     if args.vae_path:
         config.pipeline.pipeline_args.vae_path = args.vae_path
+    if text_encoder_device is not None:
+        config.pipeline.pipeline_args.text_encoder_device = str(text_encoder_device)
+        config.pipeline.pipeline_args.vram_management_enabled = False
+        print(f"Text encoder device: {text_encoder_device} ({backend.get_device_name(text_encoder_device)}); "
+              "VRAM offloading disabled", flush=True)
     inputs = mmengine.load(args.input_file)
     output_dir = inputs.pop("output_dir", None)
     use_prompt_rewriter = inputs.pop("use_prompt_rewriter", False)

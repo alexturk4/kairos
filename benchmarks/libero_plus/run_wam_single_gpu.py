@@ -97,6 +97,7 @@ def describe_environment(model):
     return {
         "torch": torch.__version__,
         "text_encoder_device": None if model.text_encoder_device is None else str(model.text_encoder_device),
+        "vlm_drops_image": bool(getattr(model.prompter, "qw_drop_img_in_vlm", False)),
         "dynamo_disabled": dynamo_disabled(),
         "inductor_caches_disabled": os.environ.get("TORCHINDUCTOR_FORCE_DISABLE_CACHES") == "1",
         "attn_method": {name: getattr(getattr(model.dit, name, None), "attn_method", None)
@@ -192,6 +193,8 @@ def main():
         raise FileNotFoundError(f"WAM checkpoint not found: {checkpoint}")
     os.environ["KAIROS_MODEL_DIR"] = str(model_dir)
     os.environ["WAM_PRETRAINED_DIT"] = str(checkpoint)
+    # Match run.sh (text-only VLM); read by the text encoder at construction.
+    os.environ.setdefault("QW_DROP_IMG_IN_VLM", "1")
 
     config = Config.fromfile(str(config_path), lazy_import=False)
     if config.pipeline.get("use_cfg_parallel", False) or config.pipeline.get("parallel_mode"):
