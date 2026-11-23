@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import copy
 import torch, warnings, glob, os, types
@@ -995,6 +996,8 @@ class WanVideoUnit_InputVideoEmbedder(PipelineUnit):
 
 
 class WanVideoUnit_PromptEmbedder(PipelineUnit):
+    CACHE_MAX_ENTRIES = 1024  # ~0.7 MB each on host at the longest prompts
+
     def __init__(self):
         super().__init__(
             seperate_cfg=True,
@@ -1003,10 +1006,18 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
             input_params_nega={"prompt": "negative_prompt", "positive": "positive"},
             onload_model_names=("prompter",)
         )
+        self._cache = collections.OrderedDict()
 
     def process(self, pipe, prompt, positive, input_image=None) -> dict:
         if positive is not None and not positive:
             input_image = None
+        # Embeddings depend on the image only when the VLM sees it; with images dropped they are a pure function of the text.
+        cache_key = (prompt, bool(positive)) if isinstance(prompt, str) and getattr(pipe.prompter, "qw_drop_img_in_vlm", False) else None
+        cached = self._cache.get(cache_key) if cache_key is not None else None
+        if cached is not None:
+            self._cache.move_to_end(cache_key)
+            prompt_emb, attn_mask = cached
+            return {"context": prompt_emb.to(pipe.device), "context_mask": None if attn_mask is None else attn_mask.to(pipe.device)}
         pipe.load_models_to_device(self.onload_model_names)
         encoder_device = pipe.text_encoder_device or pipe.device
         prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=input_image, positive=positive, device=encoder_device)
@@ -1029,6 +1040,10 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
                     torch.zeros_like(attn_mask)
                 )
         """
+        if cache_key is not None:
+            self._cache[cache_key] = (prompt_emb.cpu(), None if attn_mask is None else attn_mask.cpu())
+            if len(self._cache) > self.CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
         return {"context": prompt_emb, "context_mask": attn_mask}
 
 
@@ -1202,7 +1217,8 @@ class WanVideoUnit_ImageEmbedderFused(PipelineUnit):
     def __init__(self):
         super().__init__(
             input_params=("input_image", "latents", "height", "width", "tiled", "tile_size", "tile_stride"),
-            onload_model_names=("vae",)
+            # The DiT is needed right after; keeping it resident avoids an offload/onload round trip per call.
+            onload_model_names=("vae", "dit")
         )
 
     def process(self, pipe: KairosEmbodiedWAMPipeline, input_image, latents, height, width, tiled, tile_size, tile_stride):

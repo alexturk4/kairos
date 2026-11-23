@@ -3,6 +3,24 @@
 Append dated entries here as local adaptations are made. Record why each change
 is needed, the affected files, and what was validated.
 
+## 2026-11-23 - Cache WAM prompt embeddings and keep the DiT resident
+
+- `WanVideoUnit_PromptEmbedder` (`kairos_embodied_wam_pipeline.py`): cache
+  `(context, context_mask)` on host keyed by `(prompt, positive)` (LRU, 1024
+  entries). Only active when `qw_drop_img_in_vlm` is set (embedding then depends
+  on the text alone, as in the LIBERO-Plus eval where the prompt is constant per
+  task). A hit skips Qwen entirely, so it is neither loaded nor evicted.
+- `WanVideoUnit_ImageEmbedderFused` now onloads `("vae", "dit")`: the DiT is
+  needed right after, so it is no longer offloaded and re-onloaded every call.
+- Validation on xpu:0 (`run_wam_single_gpu.py --profile`, 6 rotating prompts, 10
+  steps; xpu:0 is slower than xpu:2): cache misses unchanged (18.1 s); cache
+  hits 18.09 -> 0.64 s (28x) with `PromptEmbedder` 8.6 s -> 0.2 ms,
+  `ImageEmbedderFused` 5.75 s -> 141 ms, peak allocated 15.6 -> 9.8 GiB.
+  Actions vs the uncached baseline: bit-identical for prompts 0-1, rel L2 <=
+  4.7e-2 for prompts 2-5, versus a same-code rerun noise floor of 3.7e-2. A cache
+  hit returns exactly the same actions as the miss that populated it.
+  Artifacts: `output/reports/prompt_cache/`.
+
 ## 2026-11-20 - Skip negative-prompt encoding in WAM action mode
 
 - `KairosEmbodiedWAMPipeline.__call__`: force `cfg_scale=1.0` for
