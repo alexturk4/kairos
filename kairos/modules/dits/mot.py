@@ -114,7 +114,11 @@ def real_flash_attention(
         attn_method='flex',
         return_clone=False):
 
-    if compatibility_mode or attn_method in ('torch_compat', 'sdpa'):
+    if (
+        compatibility_mode
+        or attn_method in ('torch_compat', 'sdpa')
+        or (attn_method == 'flash' and not FLASH_ATTN_2_AVAILABLE)
+    ):
         q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
         k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
         v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)

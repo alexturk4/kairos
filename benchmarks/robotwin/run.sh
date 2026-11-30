@@ -5,6 +5,7 @@
 # Key env vars:
 #   WAM_PRETRAINED_DIT            - path to WAM checkpoint (.safetensors)
 #   WAM_GPU_IDS                   - GPU IDs for WAM server (default: 0,1,2,3)
+#   WAM_XPU_IDS_OVERRIDE         - Level Zero device IDs; selects the XPU config
 #   DATASET_STATS_PATH            - path to dataset_stats.json
 #   EVAL_OUTPUT_DIR               - eval output directory
 #   EVAL_GPU_IDS                  - GPU IDs for eval client workers (default: WAM_GPU_IDS)
@@ -19,7 +20,11 @@ export COMMON_ROOT="${COMMON_ROOT:-$(cd "${PROJECT_ROOT}/../common" && pwd)}"
 export KAIROS_WAM_ROOT="${KAIROS_WAM_ROOT:-$(cd "${PROJECT_ROOT}/../.." && pwd)}"
 export ROBOTWIN_ROOT="${ROBOTWIN_ROOT:-${PROJECT_ROOT}/third_party/RoboTwin}"
 export EVAL_STEP_LIMIT_FILE="${EVAL_STEP_LIMIT_FILE:-${PROJECT_ROOT}/robotwin_eval/config/_eval_step_limit.yml}"
-export WAM_CFG_PATH="${WAM_CFG_PATH:-${PROJECT_ROOT}/configs/robotwin_wam_infer_config.py}"
+_default_wam_cfg="${PROJECT_ROOT}/configs/robotwin_wam_infer_config.py"
+if [[ -n "${WAM_XPU_IDS_OVERRIDE:-}" ]]; then
+  _default_wam_cfg="${PROJECT_ROOT}/configs/robotwin_wam_infer_config_xpu.py"
+fi
+export WAM_CFG_PATH="${WAM_CFG_PATH:-${_default_wam_cfg}}"
 export WAM_HOST="${WAM_HOST:-0.0.0.0}"
 export WAM_PORT="${WAM_PORT:-8006}"
 export MODEL_ENDPOINT="${MODEL_ENDPOINT:-http://127.0.0.1:${WAM_PORT}}"
